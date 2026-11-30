@@ -67,11 +67,11 @@ Do not alter the experiment repo or deploy infrastructure in this plan.
 **Files:**
 - Read: `src/content/docs/reference/postgres-entity-graphs.mdx`
 
-- [ ] **Step 1: Inventory every measured claim before editing**
+- [x] **Step 1: Inventory every measured claim before editing**
 
 Create a temporary checklist outside the repository or use the scope list above. Mark each occurrence in the document's lede, TL;DR, topology, traversal sections, extension catalogue, extraction sections, reading-the-numbers section and evidence table. Do not rewrite from memory; use the current file as the source.
 
-- [ ] **Step 2: Define the public section boundaries**
+- [x] **Step 2: Define the public section boundaries**
 
 Keep the existing section anchors where possible. The final shape should be:
 
@@ -86,7 +86,7 @@ Keep the existing section anchors where possible. The final shape should be:
 9. Evidence: measured versus documented rows, including unresolved questions.
 10. Reproduction: what a reader can reproduce from the published claims and what requires disposable infrastructure; no private path or internal command.
 
-- [ ] **Step 3: Check anchor dependencies before changing headings**
+- [x] **Step 3: Check anchor dependencies before changing headings**
 
 Run:
 
@@ -104,7 +104,7 @@ Expected: identify any internal links before changing heading text. Keep existin
 **Files:**
 - Modify: `src/content/docs/reference/postgres-entity-graphs.mdx:8-75`
 
-- [ ] **Step 1: Replace the lede with availability plus design scope**
+- [x] **Step 1: Replace the lede with availability plus design scope**
 
 Use this shape, adapting only line wrapping and surrounding paragraph flow:
 
@@ -119,13 +119,13 @@ it.
 
 Follow it with the existing explanation of graph questions versus graph products. Do not mention the private lab path, project billing, session teardown or internal deployment state.
 
-- [ ] **Step 2: Keep full provenance in one compact paragraph**
+- [x] **Step 2: Keep full provenance in one compact paragraph**
 
 Preserve all of these exact facts in the provenance paragraph: disposable project, `ap-southeast-1`, Postgres 17.6, medium compute, 2 vCPU / 4 GB, 2026-08-10 and 2026-08-11, `EXPLAIN ANALYZE` execution time, cold first run discarded, database work rather than round trip, and the floor caveat for real deployments.
 
 Use `disposable project` or `throwaway project` consistently with the rest of the public corpus. Do not call it "the current project" because it has been destroyed.
 
-- [ ] **Step 3: Turn the status block into a durable reader caveat**
+- [x] **Step 3: Turn the status block into a durable reader caveat**
 
 Do not retain an `Aside` titled `Status` with session language. Put the editorial extractor finding in the TL;DR or an extraction subsection:
 
@@ -138,7 +138,7 @@ Do not retain an `Aside` titled `Status` with session language. Put the editoria
 
 Retain the exact counts and defects. The sentence must say this is a measured finding, not a quality claim.
 
-- [ ] **Step 4: Preserve unresolved measurements without calling them session work items**
+- [x] **Step 4: Preserve unresolved measurements without calling them session work items**
 
 State them in the extraction/corpus-sizing sections and evidence table:
 
@@ -155,11 +155,11 @@ Use "not measured" or "not discoverable". Do not use "still open", "resumed", "n
 **Files:**
 - Modify: `src/content/docs/reference/postgres-entity-graphs.mdx:150-end`
 
-- [ ] **Step 1: Keep the extension and traversal measurements in their current sections**
+- [x] **Step 1: Keep the extension and traversal measurements in their current sections**
 
 Do not shorten the algorithm table. Preserve the measured values for recursive CTE, Dijkstra, connected components, articulation points and bridges. Keep the distinction between bounded CTE neighbourhood expansion and global pgrouting algorithms.
 
-- [ ] **Step 2: Make the extraction section reader-oriented**
+- [x] **Step 2: Make the extraction section reader-oriented**
 
 Order the section as:
 
@@ -173,11 +173,11 @@ Order the section as:
 
 Use paragraphs that explain what the number means, then retain the existing tables and caveats. Do not introduce a new production recommendation beyond the measured candidate-generation/external-OCR boundary.
 
-- [ ] **Step 3: Preserve corpus-sizing details in a stable section**
+- [x] **Step 3: Preserve corpus-sizing details in a stable section**
 
 Keep the exact extracted/source ratios, aggregate ratio, TOAST ratio, PDF byte caveat, disk probe result and the 88% disk-full observation. Explain that the Management API did not reveal a maximum disk-size field, so the experiment does not claim a provider ceiling.
 
-- [ ] **Step 4: Rewrite the evidence table only for audience and consistency**
+- [x] **Step 4: Rewrite the evidence table only for audience and consistency**
 
 Keep the `Claim | How it was checked` structure. For each row:
 
@@ -187,7 +187,7 @@ Keep the `Claim | How it was checked` structure. For each row:
 - Remove private paths, `RUNLOG`, loop/judge references and lifecycle details.
 - Keep external links inline where the table currently uses them; do not create a second Sources section.
 
-- [ ] **Step 5: Add a public reproduction section only if it can be truthful**
+- [x] **Step 5: Add a public reproduction section only if it can be truthful**
 
 If the article already has a reproduction section, rewrite it to describe the fixed corpus, schema, query set and measurement method without private paths or commands. If no public repository or reproducible command is linked from the article, do not invent one and do not claim one-command rebuildability. State that the figures are measurements from the described disposable setup and that the evidence table identifies how each was checked.
 
@@ -198,7 +198,7 @@ If the article already has a reproduction section, rewrite it to describe the fi
 **Files:**
 - Modify: `tests/pins.test.ts` only if needed
 
-- [ ] **Step 1: Inspect whether this document already has pins**
+- [x] **Step 1: Inspect whether this document already has pins**
 
 Run:
 
@@ -209,7 +209,7 @@ rg -n "POSTGRES|entity-graphs|postgres-entity" tests/pins.test.ts
 
 Expected: no existing pin for `reference/postgres-entity-graphs` unless another revision added one after this plan.
 
-- [ ] **Step 2: Add pins for durable corrections, not every number**
+- [x] **Step 2: Add pins for durable corrections, not every number**
 
 If the doc has no existing pin, add one only for the public-facing boundaries most likely to regress:
 
@@ -235,7 +235,7 @@ If the doc has no existing pin, add one only for the public-facing boundaries mo
 
 Use the exact final wording if it differs. Do not pin transient status such as "currently offline" if the demo may later be brought back.
 
-- [ ] **Step 3: Add no new test when generic checks already cover the change**
+- [x] **Step 3: Add no new test when generic checks already cover the change**
 
 The editorial change does not add runtime logic. Do not create a new test file. The existing MDX, citation, structure, machine-written phrasing, built-page and pin checks are sufficient.
 
@@ -247,7 +247,7 @@ The editorial change does not add runtime logic. Do not create a new test file. 
 - Verify: `src/content/docs/reference/postgres-entity-graphs.mdx`
 - Verify: `tests/pins.test.ts`
 
-- [ ] **Step 1: Search for internal leakage and lost details**
+- [x] **Step 1: Search for internal leakage and lost details**
 
 Run:
 
@@ -266,7 +266,7 @@ rg -n "1521|10016|14233|17\.6|ap-southeast-1|2026-08-10|2026-08-11|561|2284|0\.2
 
 Expected: every required value has at least one match in the public document.
 
-- [ ] **Step 2: Run the full documentation build**
+- [x] **Step 2: Run the full documentation build**
 
 Run:
 
@@ -276,7 +276,7 @@ bun run build
 
 Expected: exit 0, all document tests pass, no footnote or built-page failures.
 
-- [ ] **Step 3: Inspect the final diff for detail deletion**
+- [x] **Step 3: Inspect the final diff for detail deletion**
 
 Run:
 
@@ -288,7 +288,7 @@ git diff -- src/content/docs/reference/postgres-entity-graphs.mdx tests/pins.tes
 
 Expected: only the intended reference doc and optional pin changes are present; no measured number, date, URL or caveat disappears without an explicit replacement.
 
-- [ ] **Step 4: Commit the editorial cleanup**
+- [x] **Step 4: Commit the editorial cleanup**
 
 ```bash
 git add src/content/docs/reference/postgres-entity-graphs.mdx tests/pins.test.ts
@@ -301,10 +301,10 @@ Expected: commit succeeds using the user's configured identity and contains no A
 
 ## Self-review checklist
 
-- [ ] No internal path, experiment track, session state, billing note or teardown command remains in the public doc.
-- [ ] The demo URL remains, with availability phrased as optional/disposable rather than as a promise of uptime.
-- [ ] Every measured count, latency, date, environment, status code, ratio and caveat listed under Scope and invariants remains in the final document.
-- [ ] The person/organization result is described as noisy candidate generation, not as a production-quality extractor.
-- [ ] OCR, disk ceiling and vector recall are described as bounded findings, not roadmap promises or private internal work items.
-- [ ] Evidence still separates measured, documented, not discoverable and not measured.
-- [ ] `bun run build` passes before completion.
+- [x] No internal path, experiment track, session state, billing note or teardown command remains in the public doc.
+- [x] The demo URL remains, with availability phrased as optional/disposable rather than as a promise of uptime.
+- [x] Every measured count, latency, date, environment, status code, ratio and caveat listed under Scope and invariants remains in the final document.
+- [x] The person/organization result is described as noisy candidate generation, not as a production-quality extractor.
+- [x] OCR, disk ceiling and vector recall are described as bounded findings, not roadmap promises or private internal work items.
+- [x] Evidence still separates measured, documented, not discoverable and not measured.
+- [x] `bun run build` passes before completion.

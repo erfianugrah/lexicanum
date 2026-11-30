@@ -149,7 +149,7 @@ the gates only, no deploy.
   fences and MDX comments, with or without a `#fragment`. A new doc must be
   linked from at least one other doc: `tests/docs.test.ts` fails otherwise,
   except for the docs frozen in `tests/no-inbound-baseline.json` (4 at
-  2026-10-21, 3 at 2026-11-18). Link one of those and remove it from the baseline in the same
+  2026-10-21, 3 at 2026-11-18, 2 at 2026-11-30). Link one of those and remove it from the baseline in the same
   commit - a stale entry fails too.
 
 ## Public surface
@@ -246,7 +246,7 @@ frontmatter (same fields as reference: title, description, author, category,
 Lede (what you'll build + prerequisites)
 Constants preamble - if measurement-heavy: the fixed facts every later claim
   depends on (hardware/IDs, physics, event IDs, GUIDs, expected numbers),
-  as tables, before any steps (see usb4-10gbe-windows-tuning)
+  as tables, before any steps (see 10gbe-link-tuning)
 Architecture overview + Component Versions + diagram
 Part 1..N / Step 1..N (sequential, each independently verifiable)
 Verification
@@ -316,8 +316,9 @@ experiment has none. It exists because module ids collide across experiments:
 Claims need proof: cite inline to a source that actually says it, mark it measured
 (method in Reading-the-numbers), or mark it undocumented. Hedged inference is not a
 fourth option, and no legal-conclusion verdicts. Never hand-write a `## References`
-heading (the rehype pass renames Footnotes, so a manual one renders two h2s); check
-with a count of `<h2[^>]*>References` in `dist`, not `grep -c`.
+heading; the rehype pass drops a manual heading when it also generates the
+Footnotes/References section, avoiding duplicate h2s. Check with a count of
+`<h2[^>]*>References` in `dist`, not `grep -c`.
 
 Cite the source path when answering from docs.erfi.io in chat, too.
 
