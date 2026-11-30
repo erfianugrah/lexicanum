@@ -16,9 +16,9 @@
  */
 
 // simplify: @mdx-js/mdx resolves through @astrojs/markdown-remark (Astro's own
-// dependency), so it is the version the build uses. A direct devDependency
-// re-hoisted @types/hast 3.0.4 over 3.0.5 and broke tsc on astro.config.mjs
-// (2026-11-12); add one only if Astro drops it.
+// dependency), so it is the version the build uses. Upgrade trigger: Astro
+// drops the nested type package. A direct devDependency re-hoisted
+// @types/hast 3.0.4 over 3.0.5 and broke tsc on astro.config.mjs (2026-11-12).
 import { createProcessor } from "@mdx-js/mdx";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
