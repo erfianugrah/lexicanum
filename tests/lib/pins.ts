@@ -687,7 +687,7 @@ export const pins: Pin[] = [
   {
     doc: "reference/postgres-entity-graphs",
     mustContain: [
-      "The [working example](https://pggraph.erfi.dev)",
+      "The working example (pggraph.erfi.dev, retired on 2026-11-30)",
       "561 persons and 2284 organizations",
       "candidate-generation example",
       "not a production named-entity recognizer",
