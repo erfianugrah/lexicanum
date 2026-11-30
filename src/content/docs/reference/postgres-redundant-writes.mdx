@@ -25,7 +25,9 @@ RW05 plain upsert at 1,000,000 rows on the two Alpine images (pg17
 315365912-317161685, pg15 312633950-316851134). WAL bytes are the statement's
 own figure from `EXPLAIN (ANALYZE, WAL)`; the `pg_current_wal_insert_lsn()`
 diff across the transaction (commit record and background WAL included) is in
-the artifact as `wal_bytes_lsn`. Every figure outside the OrioleDB section ran on that local rig: nothing
+the artifact as `wal_bytes_lsn`. Every figure outside the OrioleDB and
+[index-driven write amplification](#index-driven-write-amplification-on-a-277m-row-table)
+sections ran on that local rig: nothing
 there ran on a hosted project, and the disk IO (input/output) budget section quotes the
 Supabase docs and does not claim a measured hosted effect. The
 [On OrioleDB (hosted)](#on-orioledb-hosted) section is the one hosted run:
@@ -35,9 +37,12 @@ experiment (OR01 to OR04), through the session-mode pooler. Its figures are
 measured on 2026-10-10; the sentences in it about bloat and VACUUM that quote
 Supabase's launch post and changelog are documented, not measured here. The
 rest of the OrioleDB comparison (pgbench, refused statements, conversion, PITR (point-in-time recovery),
-Realtime) is on the [OrioleDB reference](/reference/supabase-orioledb/). Figures
+Realtime) is on the [OrioleDB reference](/reference/supabase-orioledb/). The
+[index-driven write amplification](#index-driven-write-amplification-on-a-277m-row-table)
+section is a dated 2026-11-30 measurement from the self-hosted
+[agent memory store](/reference/agent-memory-store/) at 2,767,660 rows. Figures
 are PG (PostgreSQL) 17.11 (`postgres:17-alpine`) at 1,000,000 rows unless a row or the
-OrioleDB section says otherwise.
+OrioleDB or 2026-11-30 section says otherwise.
 
 **TL;DR**
 
@@ -70,6 +75,15 @@ OrioleDB section says otherwise.
   a heap table in the same project; the OrioleDB table did not grow and the
   heap table doubled. The `DO UPDATE` guard's lock cost (5616512 bytes on heap)
   was 224 bytes on OrioleDB.
+- On a 2,767,660-row `messages` table (2026-11-30) carrying both a generated
+  `tsvector` GIN (Generalized Inverted Index) index and a `halfvec(384)` HNSW (Hierarchical Navigable Small World) index, every embedding
+  `UPDATE` was ineligible for HOT (heap-only tuple) treatment and re-queued the
+  row's FTS (full-text search) keys into the GIN pending
+  list, growing the GIN index to 21 GB; rebuilding it with
+  `CREATE INDEX CONCURRENTLY` and `fastupdate = false` took 11m48s and
+  produced a 1.5 GB index, while moving embeddings to a side table and
+  installing a generated-column-aware `BEFORE UPDATE` trigger stopped both
+  sources of churn.
 
 ## Which guard to pick
 
@@ -104,7 +118,7 @@ before the statement:
 | 1,000,000 | 1000000 | 1000000 | 400162756 | 12091 | 11109000 | 5598.37 |
 
 The heap doubled at every size (76562432 -> 153124864 bytes at 1,000,000).
-No update was HOT (`n_tup_hot_upd` 0 in every cell). A heap-only update needs
+No update was HOT (heap-only tuple; `n_tup_hot_upd` 0 in every cell). A heap-only update needs
 "sufficient free space on the page containing the old row"[^pg-hot], and the
 fixture's pages were full, so each new version went to another page and,
 without HOT, needed a new primary-key index entry as well. PG 15.19 and the
@@ -393,6 +407,196 @@ reuses a 256KB ring of buffers rather than filling shared
 buffers[^pg-buffer-ring], so repeated counts do not get cheaper by caching in
 Postgres.
 
+## Index-driven write amplification on a 2.77M-row table
+
+The fixture above had a primary-key B-tree and no secondary indexes. On
+2026-11-30 the self-hosted [agent memory store](/reference/agent-memory-store/)
+(`pgvector/pgvector:0.8.7-pg19`, 1.5 GB `shared_buffers`) showed what happens
+when an update-heavy column shares a heap table with a full-text GIN index. At
+the pre-cutover snapshot `messages` held 2,767,660 rows: 2,498,242 embedded and
+192,432 pending embedding (the remaining rows are empty or excluded `loop`
+rows). Before cutover, with dead tuples still present, `messages` measured
+37 GB including 14 GB of indexes.
+
+### Why embedding updates bloated the FTS GIN index
+
+`messages` carried a generated `fts tsvector` column indexed by a GIN index
+(`messages_fts_gin`) and a nullable `embedding vector(384)` column indexed by an
+HNSW expression index (`USING hnsw ((embedding::halfvec(384)) halfvec_cosine_ops)`)
+for ANN (approximate nearest neighbor) queries. Two
+mechanisms turned background vector writes and re-synced ingest batches into
+GIN bloat:
+
+1. An update is eligible for HOT only when it "does not modify any columns
+   referenced by the table's indexes, not including summarizing indexes"[^pg-hot].
+   Because the HNSW expression index referenced `embedding`, every background
+   `UPDATE messages SET embedding = ...` was non-HOT and wrote a new heap tuple
+   plus new index entries in every index on `messages`, even though `content`
+   and `fts` had not changed.
+2. B-tree indexes absorb version churn from updates that do not logically modify
+   their indexed columns through bottom-up index deletion passes triggered
+   before an anticipated page split[^pg-btree-del]. In contrast, with GIN
+   `fastupdate` enabled (the default), each non-HOT update appends all keys
+   extracted from the row's `tsvector` into a temporary, unsorted pending list
+   until vacuum, autoanalyze, `gin_clean_pending_list`, or
+   `gin_pending_list_limit` moves them into the main GIN structure, and every
+   FTS query must scan that pending list in addition to the main index[^pg-gin].
+3. Ingest batches arrive through PostgREST with
+   `Prefer: resolution=merge-duplicates`, which runs
+   `INSERT ... ON CONFLICT DO UPDATE` without a `WHERE` guard. Re-syncing
+   existing session files rewrote identical message rows and appended another
+   copy of each row's `tsvector` keys to the pending list. Together with the
+   embedding updates, `messages` accumulated about 5.1M dead tuples.
+
+| Observation or step (2026-11-30, 2,767,660 messages) | Figure | Provenance |
+| --- | --- | --- |
+| Pre-cutover row counts (`messages` / embedded / pending) | 2,767,660 / 2,498,242 / 192,432 | Measured live before migration 058 |
+| `messages_fts_gin` size with accumulated pending list | 21 GB | Measured live before rebuild |
+| Manual `gin_clean_pending_list('messages_fts_gin'::regclass)` | 1h40, did not complete (cancelled) | Measured live; held index page locks while autovacuum `ANALYZE` waited 58 min |
+| Fresh `CREATE INDEX CONCURRENTLY ... WITH (fastupdate = false)` | 11m48s, 1.5 GB | Measured live |
+| `/semantic/metrics` exact `SELECT count(*), count(embedding) FROM messages` | 26,980 calls over 9.4 days, 2.75 s mean, 9.07e9 blocks read (~2.7 GB/call) | Measured live from `pg_stat_statements` (30 s Prometheus scrape interval) |
+| Planner estimate (`pg_class.reltuples` + `pg_stats.null_frac`) under load | 201.920 ms | Measured live (one `psql \timing` run during the incident) |
+| Local sync process fan-out and PostgREST errors | 66 sync processes (61 full sweeps); 419 HTTP (Hypertext Transfer Protocol) 504 and 5 HTTP 500 (`PGRST003`) in 500 log lines | Measured live |
+
+Replacing the bloated 21 GB index online with `CREATE INDEX CONCURRENTLY`[^pg-createindex]
+and `WITH (fastupdate = false)`[^pg-gin] took 11m48s and produced a 1.5 GB
+index. Dropping the old index restored search. Post-cutover semantic search
+returned 200 in 1.40s; full-text search took 17.3s cold and 0.62-0.76s on its
+final three runs. These are incident-window measurements, not a controlled
+before/after benchmark.
+
+Two non-index amplifiers compounded the outage during the same window. First,
+Prometheus scraped `/semantic/metrics` every 30 s, and that endpoint ran the
+exact `count(*)` and `count(embedding)` scan shown in the table above, reading
+about 336K blocks (~2.7 GB) per call against 1.5 GB of `shared_buffers` (19x the
+block reads of all ingest `INSERT`s combined) and evicting the working set. Switching `messages` to
+`pg_class.reltuples` and the embedding column's `pg_stats.null_frac` cut that
+read to 201.920 ms under load while leaving the small `memories` and
+`ledger_entries` tables exact. Second, 66 local sync processes held 66 HTTPS (Hypertext Transfer Protocol Secure)
+connections at once because the session-start throttle was per process rather
+than host-wide; adding a host-wide non-blocking `flock` around full sweeps and a
+15-minute command-line interface (CLI) timeout stopped the fan-out. The PostgREST documentation notes
+that `PGRST003` ("Timed out acquiring connection from connection pool")
+indicates slow queries or high request concurrency and that raising `db-pool` is
+not a fix when the database is already saturated[^pgrst-pool], so the pool size
+was left unchanged.
+
+### Moving vectors and the backlog to a side table
+
+Migrations 058-060 separate the asynchronous vector lifecycle from `messages`:
+
+```sql
+LOCK TABLE public.messages IN SHARE MODE;
+
+CREATE TABLE IF NOT EXISTS public.message_embeddings (
+    session_key text NOT NULL,
+    ordinal     integer NOT NULL,
+    embedding   vector(384),
+    queued_at   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (session_key, ordinal),
+    FOREIGN KEY (session_key, ordinal)
+        REFERENCES public.messages (session_key, ordinal) ON DELETE CASCADE
+);
+```
+
+- `message_embeddings` uses the same `(session_key, ordinal)` PK (primary key)
+  as `messages`, with an FK (foreign key) `ON DELETE CASCADE`. A row with
+  `embedding IS NULL` is a backlog marker; rows that never embed
+  (`source = 'loop'` or empty `content`) have no side row.
+- `LOCK TABLE public.messages IN SHARE MODE` blocks concurrent writes during the
+  copy, validation and trigger installation while allowing `ACCESS SHARE` reads
+  to continue. Without that barrier, a message committed between the copy
+  snapshot and `CREATE TRIGGER` could miss its side row.
+- After copying every existing vector and `NULL` backlog row (2,498,242 and
+  192,432 at the pre-cutover snapshot) with `INSERT INTO public.message_embeddings ... ON CONFLICT (session_key, ordinal) DO NOTHING`,
+  a no-loss guard left-joins `messages` to `message_embeddings` and raises an
+  exception if any eligible row is missing (`e.session_key IS NULL`) or has
+  `e.embedding IS DISTINCT FROM m.embedding`, aborting the transaction before
+  `DROP INDEX` and `ALTER TABLE public.messages DROP COLUMN embedding` can run.
+- An `AFTER INSERT OR UPDATE OF content` trigger (`enqueue_message_embedding`)
+  inserts or resets `(session_key, ordinal, NULL, now())` in
+  `message_embeddings` when
+  `TG_OP = 'INSERT' OR NEW.content IS DISTINCT FROM OLD.content`, and deletes
+  the side row if `content` becomes empty or `source = 'loop'`.
+- Migrations 059 and 060 build `message_embeddings_hnsw_half`
+  (`USING hnsw ((embedding::halfvec(384)) halfvec_cosine_ops)`) and the partial
+  backlog index
+  `message_embeddings_embed_pending ON public.message_embeddings (queued_at DESC, session_key, ordinal) WHERE embedding IS NULL`
+  with `CREATE INDEX CONCURRENTLY`[^pg-createindex].
+- The single embedding worker reads pending `(session_key, ordinal, content)` by
+  joining `message_embeddings` to `messages`, calls `conn.commit()` before CPU (central processing unit)
+  inference so no transaction stays open across the forward pass, and updates
+  `message_embeddings` only if the source text in `messages` has not changed:
+  ```sql
+  UPDATE message_embeddings e
+     SET embedding = $1::vector, queued_at = now()
+   WHERE e.session_key = $2 AND e.ordinal = $3
+     AND EXISTS (
+         SELECT 1 FROM messages m
+          WHERE m.session_key = e.session_key
+            AND m.ordinal = e.ordinal
+            AND m.content = $4
+     );
+  ```
+
+With vectors in `message_embeddings`, embedding a pending row updates only the
+side table and its HNSW and partial indexes; in the migration regression test on
+`pgvector/pgvector:0.8.7-pg19`, `pg_stat_user_tables.n_tup_upd` on `messages`
+remained unchanged across embedding writes.
+
+### Suppressing whole-row no-op upserts when a table has a generated column
+
+Because PostgREST `Prefer: resolution=merge-duplicates` generates the
+`INSERT ... ON CONFLICT DO UPDATE` statement itself, the client cannot attach a
+`WHERE (...) IS DISTINCT FROM (...)` clause to the SQL (Structured Query Language).
+A row-level `BEFORE UPDATE` trigger that returns `NULL` abandons the update for
+that row before the heap or any index is modified[^pg-trigger-def].
+
+In `BEFORE` triggers, stored generated columns are not yet computed on `NEW`. The PostgreSQL trigger
+documentation specifies that "stored generated columns are computed after
+`BEFORE` triggers and before `AFTER` triggers. Therefore, the generated value
+can be inspected in `AFTER` triggers. In `BEFORE` triggers, the `OLD` row
+contains the old generated value, as one would expect, but the `NEW` row does
+not yet contain the new generated value and should not be accessed."[^pg-trigger-def]
+When migration 061 was tested against `pgvector/pgvector:0.8.7-pg19`, the no-op
+suppression regression test initially caught `NEW.fts` being `NULL` inside the
+`BEFORE UPDATE` trigger: a whole-row comparison saw `OLD.fts` as distinct from
+`NEW.fts` and let the identical update proceed.
+
+Stripping `fts` from both JSONB (binary JSON) records compares every user column while
+ignoring the uncomputed generated column:
+
+```sql
+CREATE OR REPLACE FUNCTION public.skip_noop_message_update()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+    -- NEW.fts is still NULL in a BEFORE trigger: PostgreSQL computes the
+    -- generated column afterwards. Compare every user column except fts.
+    IF to_jsonb(OLD) - 'fts' = to_jsonb(NEW) - 'fts' THEN
+        RETURN NULL;
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER messages_skip_noop_update
+BEFORE UPDATE ON public.messages
+FOR EACH ROW EXECUTE FUNCTION public.skip_noop_message_update();
+```
+
+In the regression test, re-running
+`INSERT INTO messages ... ON CONFLICT (session_key, ordinal) DO UPDATE SET content = excluded.content`
+with identical values left both `pg_stat_user_tables.n_tup_upd` and the row's
+`xmin` unchanged, while an update that changed `content` updated the row and
+re-queued its `message_embeddings` entry as `NULL`. As measured in the trigger
+tables earlier on this page, a `BEFORE UPDATE` trigger prevents the new row
+version, dead tuple and index entries, while `ON CONFLICT DO UPDATE` still locks
+the conflicting row before firing the trigger[^pg-insert]. Migration 062 also
+sets `ALTER INDEX IF EXISTS public.messages_fts_gin SET (fastupdate = false)`
+so fresh databases and restores keep the pending list off on `messages`[^pg-gin].
+
 ## How this relates to the Supabase disk IO budget
 
 The Supabase docs define disk IO as "throughput in Megabytes per second (MB/s)
@@ -443,6 +647,8 @@ experiment, run 2026-10-10.
 | Compare `USING orioledb` with `USING heap` inside one project. | The two projects differed in Postgres 17.6 vs 17.11, aarch64 vs x86_64, `pglz` vs `zstd` and 8 GB vs 2 GB disk; one project holds both engines. | OR01, OR02 |
 | On OrioleDB, measure WAL with the `pg_current_wal_insert_lsn()` diff. | No `xmin` on the table and no `CHECKPOINT` for the hosted role; 100,000-row plain upsert 5786200 bytes there against 30946504 on a heap table in the same project. | OR01, OR02 |
 | Keep the guards on OrioleDB tables too. | Guarded upsert 224 bytes of WAL on OrioleDB against 5616512 on heap; the plain upsert still wrote 5786200 bytes. | OR02, OR03 |
+| Move asynchronously updated vector columns off a table that carries a GIN index. | Non-HOT embedding updates on 2,767,660 `messages` rows fed the `fastupdate` GIN pending list until `messages_fts_gin` reached 21 GB; moving vectors to `message_embeddings` and rebuilding with `fastupdate = false` cut the index to 1.5 GB in 11m48s and left `n_tup_upd` on `messages` unchanged during embedding (2026-11-30 store cutover and regression test, not a lab module). | none |
+| Strip stored generated columns when comparing `OLD` and `NEW` in a `BEFORE UPDATE` trigger. | Stored generated columns are computed after `BEFORE` triggers[^pg-trigger-def], so `NEW.fts` is `NULL` there; `to_jsonb(OLD) - 'fts' = to_jsonb(NEW) - 'fts'` suppressed identical PostgREST merge-upserts in the migration 061 regression test (not a lab module). | none |
 | Compare `Disk IO % consumed` before and after deploying a guard. | Documented metric[^sb-compute]; the hosted effect of a guard was not measured. | none |
 
 ## Reading the numbers
@@ -496,7 +702,7 @@ digraph {
 }
 ```
 
-1. If you can change the SQL (Structured Query Language) and it is an upsert: anti-join the batch against
+1. If you can change the SQL and it is an upsert: anti-join the batch against
    the table first and keep the `IS DISTINCT FROM` guard on `DO UPDATE`.
 2. If you can change the SQL and it is an UPDATE: add
    `WHERE (cols) IS DISTINCT FROM (new values)`.
@@ -522,6 +728,9 @@ digraph {
 | OrioleDB removes bloat and the need for VACUUM | Documented[^sb-oriole-launch][^sb-oriole-changelog]; the table-size result above is consistent with it for one shape and does not test the claim |
 | Disk IO budget definition and `Disk IO % consumed` | Documented[^sb-disk-io][^sb-compute], not tested here |
 | Effect of any of this on a hosted project's disk IO | Not measured |
+| 21 GB `messages_fts_gin`, 1h40 unfinished `gin_clean_pending_list`, 11m48s / 1.5 GB `CREATE INDEX CONCURRENTLY ... WITH (fastupdate = false)`, and 2,767,660 / 2,498,242 / 192,432 pre-cutover counts | Measured live on the message store, 2026-11-30 |
+| Side-table embedding writes and `to_jsonb(OLD) - 'fts' = to_jsonb(NEW) - 'fts'` no-op trigger leave `messages.n_tup_upd` and `xmin` unchanged; `NEW.fts` is `NULL` in a `BEFORE` trigger | Migration 058-062 regression test (`pgvector/pgvector:0.8.7-pg19`), a rollback-only production probe, and documented trigger order[^pg-trigger-def] |
+| Post-cutover semantic search 200 in 1.40s; full-text search 17.3s cold, then 0.62-0.76s on the final three runs; all 2,498,242 pre-existing vectors preserved | Live requests and exact count checks after migrations 058-062 |
 
 ## Reproducing
 
@@ -563,6 +772,10 @@ and drops the Docker VM's page cache, which affects every container on that VM.
   `n_live_tup` read a different number from `count(*)` after a backfill.
 - [What a Supabase platform operation costs a client](/reference/supabase-platform-operation-cost/) -
   what is and is not known about statistics surviving a platform restart.
+- [A cross-client memory store for coding agents](/reference/agent-memory-store/) -
+  the 2.77M-message store where the 21 GB GIN pending-list incident, the
+  `message_embeddings` side-table cutover and the generated-column no-op
+  trigger ran.
 
 [^pg-insert]: PostgreSQL, "INSERT," PostgreSQL 17 Documentation. https://www.postgresql.org/docs/17/sql-insert.html
 
@@ -593,3 +806,13 @@ and drops the Docker VM's page cache, which affects every container on that VM.
 [^sb-disk-io]: Supabase, "High Disk I/O," Supabase Docs. https://supabase.com/docs/guides/troubleshooting/exhaust-disk-io
 
 [^sb-compute]: Supabase, "Compute and Disk," Supabase Docs. https://supabase.com/docs/guides/platform/compute-and-disk
+
+[^pg-btree-del]: PostgreSQL, "B-Tree Indexes - Bottom-Up Index Deletion," PostgreSQL Documentation. https://www.postgresql.org/docs/current/btree.html#BTREE-DELETION
+
+[^pg-gin]: PostgreSQL, "GIN Indexes," PostgreSQL Documentation. https://www.postgresql.org/docs/current/gin.html
+
+[^pg-createindex]: PostgreSQL, "CREATE INDEX," PostgreSQL Documentation. https://www.postgresql.org/docs/current/sql-createindex.html
+
+[^pg-trigger-def]: PostgreSQL, "Overview of Trigger Behavior," PostgreSQL Documentation. https://www.postgresql.org/docs/current/trigger-definition.html
+
+[^pgrst-pool]: PostgREST, "Connection Pool," PostgREST 14 Documentation. https://docs.postgrest.org/en/v14/references/connection_pool.html

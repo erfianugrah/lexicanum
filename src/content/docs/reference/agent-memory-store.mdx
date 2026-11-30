@@ -19,7 +19,11 @@ Measured 2026-08-09 and 2026-08-10 on a self-hosted deployment:
 Postgres 18 with pgvector, PostgREST, and a CPU (central processing unit) embedding worker, all in one
 Compose stack on a 2-core/2GB container allocation, ingesting from one
 workstation. Corpus at time of writing: 642,496 messages across three agent
-clients plus a work-ledger and an agent memory file.
+clients plus a work-ledger and an agent memory file. Later operational sections
+are dated inline, including the 2026-11-07 snapshot-budget pass and the
+[2026-11-30 side-table cutover](#moving-message-embeddings-to-a-side-table-2026-11-30)
+at 2,767,660 messages (`pgvector/pgvector:0.8.7-pg19`, 1.5 GB
+`shared_buffers`).
 
 ## TL;DR
 
@@ -51,6 +55,14 @@ clients plus a work-ledger and an agent memory file.
   to do.
 - Expose retrieval as ordinary HTTP (Hypertext Transfer Protocol). Any client that can make a request can use
   it, and protocol adapters such as MCP (Model Context Protocol) sit on top of the same endpoints.
+- Keeping an asynchronously backfilled vector column on the same heap table as a
+  full-text GIN (Generalized Inverted Index) index makes every embedding `UPDATE`
+  non-HOT (heap-only tuple) and appends the row's FTS (full-text search) keys to
+  the `fastupdate` GIN pending list. By 2026-11-30 (2,767,660 messages) the FTS
+  GIN index had reached 21 GB; rebuilding it with `CREATE INDEX CONCURRENTLY`
+  and `fastupdate = false` took 11m48s and produced a 1.5 GB index, while
+  migrations 058-062 moved `messages` vectors and `NULL` backlog markers to a
+  `message_embeddings` side table and suppressed whole-row no-op upserts.
 
 ## Topology
 
@@ -263,6 +275,13 @@ recall.
   took 5.37s before settling to 0.047-0.18s. The warm numbers on this page do
   not describe the first query after a deploy.
 
+The measurements above are from the 2026-08 inline schema at 642,496 messages,
+where `embedding` sat directly on `messages`. On 2026-11-30, at 2,767,660
+messages, `messages.embedding` and its Hierarchical Navigable Small World
+(HNSW) index moved to a
+`message_embeddings` side table; see
+[Moving message embeddings to a side table (2026-11-30)](#moving-message-embeddings-to-a-side-table-2026-11-30).
+
 ## Embedding throughput on CPU
 
 Seeding was 640k rows through a 384-dimension CPU model.[^fastembed] The
@@ -389,6 +408,112 @@ that session, so an unchanged session needs no work. Both conversions were
 checked against the old materialised views before shipping: the parameterised
 body over 13 complete days, and over 50 sessions, gave zero differing rows.
 
+## Moving message embeddings to a side table (2026-11-30)
+
+By 2026-11-30 the corpus had grown from 642,496 messages to 2,767,660 messages
+at the pre-cutover snapshot (2,498,242 embedded, 192,432 pending embedding; the
+remaining rows are empty or excluded `loop` rows). Before cutover, with dead
+tuples still present, `messages` measured 37 GB including 14 GB of indexes
+against 1.5 GB of `shared_buffers`.
+
+### How inline vector writes and merge-upserts grew the FTS GIN index to 21 GB
+
+On the 2026-08 schema, `messages` held both the generated `fts tsvector` column
+(indexed by `messages_fts_gin`) and `embedding vector(384)` (indexed by
+`messages_hnsw_half`, `USING hnsw ((embedding::halfvec(384)) halfvec_cosine_ops)`
+for ANN (approximate nearest neighbor) search). That layout coupled every
+background vector write to the full-text index:
+
+1. PostgreSQL performs a HOT (heap-only tuple) update only when the update
+   "does not modify any columns referenced by the table's indexes, not including
+   summarizing indexes"[^pg-hot]. Because the HNSW expression index referenced
+   `embedding`, every `UPDATE messages SET embedding = ...` was non-HOT and
+   wrote a new heap tuple plus new entries into every index on `messages`.
+2. B-tree indexes reclaim version churn from updates that do not logically
+   modify their indexed columns through bottom-up index deletion passes before
+   page splits[^pg-btree-del]. In contrast, with GIN `fastupdate` enabled (the
+   default), each non-HOT update appends the row's `tsvector` keys
+   to an unsorted pending list until vacuum, autoanalyze,
+   `gin_clean_pending_list`, or `gin_pending_list_limit` flushes them into the
+   main GIN tree, and every FTS query scans that pending list in addition to the
+   main index[^pg-gin].
+3. PostgREST `Prefer: resolution=merge-duplicates` upserts re-sent existing
+   rows whenever an active or re-scanned session file synced, rewriting
+   identical rows and appending the same `tsvector` keys to the pending list
+   again. Together with the embedding writes, `messages` accumulated WAL (write-ahead log)
+   volume and about 5.1M dead tuples (the
+   per-statement cost of unguarded upserts and triggers is measured in
+   [What an unchanged upsert costs in Postgres](/reference/postgres-redundant-writes/)).
+
+`messages_fts_gin` reached 21 GB. A manual
+`SELECT gin_clean_pending_list('messages_fts_gin'::regclass)` ran for 1h40
+without completing while holding index page locks that blocked autovacuum
+`ANALYZE` of `messages` for 58 minutes, and was cancelled. Building a
+replacement GIN index online with `CREATE INDEX CONCURRENTLY`[^pg-createindex]
+and `WITH (fastupdate = false)`[^pg-gin] took 11m48s and measured 1.5 GB.
+Dropping the old 21 GB index restored search. Post-cutover semantic search
+returned 200 in 1.40s; full-text search took 17.3s cold and 0.62-0.76s on its
+final three runs. These are incident-window measurements, not a controlled
+before/after benchmark.
+
+Two non-index bottlenecks compounded the outage in the same window:
+
+- Prometheus scraped `/semantic/metrics` every 30 s, and that endpoint ran an
+  exact `SELECT count(*), count(embedding) FROM messages`: 26,980 calls over
+  9.4 days, 2.75 s mean, and 9.07e9 blocks read (about 336K blocks or 2.7 GB per
+  call against 1.5 GB of `shared_buffers`, 19x the block reads of all ingest
+  `INSERT`s combined). Switching `messages` in `/metrics` and `/stats` to
+  planner estimates (`pg_class.reltuples` for the total and `pg_stats.null_frac`
+  for the embedded share) cut a live `\timing` check under load to 201.920 ms
+  while keeping the small `memories` and `ledger_entries` tables exact. That
+  measurement used the then-current `messages.embedding`; the new schema reads
+  the same statistic from `message_embeddings.embedding`.
+- On the workstation, 66 local sync processes held 66 established HTTPS (Hypertext Transfer Protocol Secure)
+  connections at once (61 of them full sweeps) because the session-start
+  throttle was per process rather than host-wide. A 500-line PostgREST log
+  sample contained 419 HTTP 504 and 5 HTTP 500 responses, including `PGRST003`
+  pool-acquisition timeouts[^pgrst-pool]. A host-wide non-blocking `flock` on
+  full sweeps (leaving the single-file fast path unlocked) and a 15-minute
+  command-line interface (CLI) budget stopped the fan-out. As the PostgREST
+  connection-pool docs state,
+  `PGRST003` indicates slow queries or high request concurrency and raising
+  `db-pool` is not a fix when the database is already saturated[^pgrst-pool], so
+  the pool size was not increased.
+
+### Current schema and worker contract (migrations 058-062)
+
+Migrations 058-062 move message vectors and their backlog out of `messages` and
+suppress whole-row no-op updates:
+
+| Migration | Change | Why |
+|---|---|---|
+| 058 (`message_embeddings`) | Takes `LOCK TABLE public.messages IN SHARE MODE`; creates `message_embeddings (session_key, ordinal, embedding vector(384), queued_at timestamptz)` with PK (primary key) `(session_key, ordinal)` and FK (foreign key) `ON DELETE CASCADE`; copies every existing vector and `NULL` backlog marker (2,498,242 and 192,432 at the pre-cutover snapshot); aborts if any eligible row is missing or has `e.embedding IS DISTINCT FROM m.embedding`; drops old `messages` vector indexes and `messages.embedding`; installs `enqueue_message_embedding()` (`AFTER INSERT OR UPDATE OF content`) | `SHARE` blocks writes while reads continue so no row committed during cutover misses its side row; the no-loss guard refuses to drop `messages.embedding` unless every eligible vector and backlog marker matched; worker updates no longer touch `messages` |
+| 059 (`message_embeddings_hnsw_half`) | `CREATE INDEX CONCURRENTLY ... ON public.message_embeddings USING hnsw ((embedding::halfvec(384)) halfvec_cosine_ops)`[^pg-createindex] | Same half-precision HNSW shape, built online on the side table |
+| 060 (`message_embeddings_embed_pending`) | `CREATE INDEX CONCURRENTLY ... ON public.message_embeddings (queued_at DESC, session_key, ordinal) WHERE embedding IS NULL` | Matches the worker's backlog query literally without scanning embedded rows |
+| 061 (`messages_skip_noop_update`) | `BEFORE UPDATE` trigger `skip_noop_message_update()` returning `NULL` when `to_jsonb(OLD) - 'fts' = to_jsonb(NEW) - 'fts'` | Suppresses identical PostgREST merge-upserts before heap or GIN writes while allowing real metadata or content edits |
+| 062 (`messages_fts_fastupdate_off`) | `ALTER INDEX IF EXISTS public.messages_fts_gin SET (fastupdate = false)`[^pg-gin] | Keeps the GIN pending list off on fresh databases and restores |
+
+Two details in those migrations came from testing and PostgreSQL's trigger execution order:
+
+- Stored generated columns are computed after `BEFORE` triggers and before
+  `AFTER` triggers[^pg-trigger-def], so `OLD.fts` holds the existing `tsvector`
+  while `NEW.fts` is still `NULL` inside `skip_noop_message_update()`. The
+  migration regression test on `pgvector/pgvector:0.8.7-pg19` initially caught
+  `NEW.fts` being `NULL` when a whole-row comparison treated an identical upsert
+  as changed. Comparing `to_jsonb(OLD) - 'fts' = to_jsonb(NEW) - 'fts'` ignores
+  the generated column and suppresses only true whole-row no-ops.
+- A single embedding worker owns the `message_embeddings` backlog, so its poll
+  query joins `message_embeddings e` (`WHERE e.embedding IS NULL`) to
+  `messages m` without `FOR UPDATE SKIP LOCKED`, then calls `conn.commit()`
+  before running the model forward pass. When writing each vector back to
+  `message_embeddings`, it checks
+  `AND EXISTS (SELECT 1 FROM messages m WHERE m.session_key = e.session_key AND m.ordinal = e.ordinal AND m.content = %s)`
+  so a concurrent content edit that re-queued the row as `NULL` is not
+  overwritten by a stale vector. `memories` and `ledger_entries` stay on their
+  inline `embedding` columns with `FOR UPDATE SKIP LOCKED`. Semantic search over
+  messages now joins `message_embeddings e` to `messages m` on
+  `(session_key, ordinal)`.
+
 ## Access model
 
 Reads are open on the LAN (local area network) and tailnet; writes always require a bearer token;
@@ -489,6 +614,13 @@ steady state and scale it up temporarily for the initial seed. This deployment
 ran 6 workers on 8 cores for the seed and scales back to 1 worker on 2 cores
 afterwards.
 
+At the 2026-11-30 cutover the corpus was 2,767,660 messages (2,498,242 embedded,
+192,432 pending). Before the cutover, dead tuples from non-HOT embedding updates
+and unguarded merge-upserts had grown `messages` to 37 GB and `messages_fts_gin`
+to 21 GB; rebuilding `messages_fts_gin` with `fastupdate = false` brought that
+index back to 1.5 GB in 11m48s, and moving vectors to `message_embeddings` took
+future embedding writes off `messages` entirely.
+
 ## Decision guide
 
 ```dot
@@ -555,7 +687,21 @@ The same decision as a list:
 | A path is one full-text token | Within one ingested message holding `~/infra/<tool>`: `creatordate tag` matched, `creatordate <tool>` and `creatordate infra` did not (2026-10-09) | Measured |
 | Whole-query substring misses multi-word memory searches | Same three words against the memories table: 0 rows as one contiguous `ILIKE` pattern, 3 with each word required separately (2026-10-09) | Measured |
 | Headlines are built only for returned rows | `EXPLAIN (ANALYZE)` of an `OR` query matching 12,702 messages: `ts_headline` evaluated above the top-10 sort, 453 ms total (2026-10-09) | Measured |
+| `messages_fts_gin` grew to 21 GB; `gin_clean_pending_list` ran 1h40 without finishing; `CREATE INDEX CONCURRENTLY ... WITH (fastupdate = false)` took 11m48s and measured 1.5 GB | Measured live on the store during the 2026-11-30 incident (2,767,660 messages, 2,498,242 embedded, 192,432 pending) | Measured |
+| `/semantic/metrics` exact `count(*), count(embedding)` read ~2.7 GB per scrape (26,980 calls, 2.75 s mean, 9.07e9 blocks); planner estimate ran in 201.920 ms under load | `pg_stat_statements` since 2026-11-20 and one `psql \timing` run on 2026-11-30 | Measured |
+| 66 local sync processes (61 full sweeps) and 419 HTTP 504 / 5 HTTP 500 (`PGRST003`) in 500 PostgREST log lines | Process list, socket table and PostgREST container logs on 2026-11-30; fixed by a host-wide full-sweep `flock` and 15-minute CLI timeout | Measured |
+| Side-table embedding writes and `to_jsonb(OLD) - 'fts' = to_jsonb(NEW) - 'fts'` trigger leave `messages.n_tup_upd` and `xmin` unchanged; `NEW.fts` is `NULL` in a `BEFORE` trigger | Migration 058-062 regression test on `pgvector/pgvector:0.8.7-pg19`, plus a rollback-only production probe | Measured |
+| Post-cutover semantic search 200 in 1.40s; full-text search 17.3s cold, then 0.62-0.76s on the final three runs; all 2,498,242 pre-existing vectors preserved | Live requests and exact count checks after migrations 058-062 | Measured |
 | Vector search quality vs FTS | No side-by-side relevance evaluation was run | Not tested |
+
+## Related docs
+
+- [What an unchanged upsert costs in Postgres](/reference/postgres-redundant-writes/) -
+  the per-statement WAL, row-lock, dead-tuple and trigger measurements behind
+  the 2026-11-30 side-table and no-op trigger fixes above.
+- [Ranking only what the rare words match](/reference/postgres-fts-rare-word-ranking/) -
+  the 2026-11-05 `ts_rank` filter on `OR`-broadened full-text queries in this
+  store.
 
 [^pgrst-upsert]: PostgREST, "Tables and Views," PostgREST Documentation. https://docs.postgrest.org/en/latest/references/api/tables_views.html
 [^pgrst-errors]: PostgREST, "Errors," PostgREST Documentation. https://docs.postgrest.org/en/latest/references/errors.html
@@ -564,3 +710,9 @@ The same decision as a list:
 [^fastembed]: Qdrant, "FastEmbed," FastEmbed Documentation. https://qdrant.github.io/fastembed/
 [^pg-select]: PostgreSQL, "SELECT," PostgreSQL Documentation. https://www.postgresql.org/docs/current/sql-select.html
 [^mcp]: Model Context Protocol, "Tools," MCP Documentation. https://modelcontextprotocol.io/docs/concepts/tools
+[^pg-hot]: PostgreSQL, "Heap-Only Tuples (HOT)," PostgreSQL Documentation. https://www.postgresql.org/docs/current/storage-hot.html
+[^pg-btree-del]: PostgreSQL, "B-Tree Indexes - Bottom-Up Index Deletion," PostgreSQL Documentation. https://www.postgresql.org/docs/current/btree.html#BTREE-DELETION
+[^pg-gin]: PostgreSQL, "GIN Indexes," PostgreSQL Documentation. https://www.postgresql.org/docs/current/gin.html
+[^pg-createindex]: PostgreSQL, "CREATE INDEX," PostgreSQL Documentation. https://www.postgresql.org/docs/current/sql-createindex.html
+[^pg-trigger-def]: PostgreSQL, "Overview of Trigger Behavior," PostgreSQL Documentation. https://www.postgresql.org/docs/current/trigger-definition.html
+[^pgrst-pool]: PostgREST, "Connection Pool," PostgREST 14 Documentation. https://docs.postgrest.org/en/v14/references/connection_pool.html
