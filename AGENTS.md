@@ -166,6 +166,17 @@ drops its old slug instead of adding it to `aliases:`, since the redirect page
 would publish the old name. History was rewritten on 2026-11-24 for the same
 reason; do not reintroduce removed literals from an old clone.
 
+## Worktrees
+
+Agent and writer worktrees live under `.worktrees/` (gitignored, excluded in
+`tsconfig.json`). A worktree gets `node_modules` as a symlink to the main
+checkout's (`ln -sfn ~/lexicanum/node_modules node_modules`): the ignore entry is
+`node_modules` without a trailing slash so the symlink is never committed (one was,
+from a Mac, until 2026-12-02), and `bun add` / `bun remove` through the symlink
+changes the main checkout. If `astro build` in a worktree fails with "Tsconfig not
+found astro/tsconfigs/strict", run `bun install --frozen-lockfile` in the main
+checkout. Details: the `git-worktrees` skill.
+
 ## Two traps in this repo
 
 - **Do not assert "zero KaTeX spans" site-wide.** `guides/magic-wan-interop` renders
