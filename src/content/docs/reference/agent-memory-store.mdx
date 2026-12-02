@@ -63,6 +63,11 @@ at 2,767,660 messages (`pgvector/pgvector:0.8.7-pg19`, 1.5 GB
   and `fastupdate = false` took 11m48s and produced a 1.5 GB index, while
   migrations 058-062 moved `messages` vectors and `NULL` backlog markers to a
   `message_embeddings` side table and suppressed whole-row no-op upserts.
+- PostgREST returns at most `db-max-rows` rows with a 200 and no error. An
+  unpaged checkpoint read passed that cap at 13,822 checkpoints, and every
+  sweep then re-sent about 190,000 rows it had already stored. Weeks of that
+  left `messages` at 38 GB with two thirds free space; `VACUUM FULL` brought
+  it to 11 GB ([performance review, 2026-12-02](#performance-review-2026-12-02)).
 
 ## Topology
 
@@ -514,6 +519,126 @@ Two details in those migrations came from testing and PostgreSQL's trigger execu
   messages now joins `message_embeddings e` to `messages m` on
   `(session_key, ordinal)`.
 
+## Performance review (2026-12-02)
+
+Two days after the cutover, full sweeps on one workstation took 3-5 minutes
+against 1-9 seconds on 2026-11-28 and 2026-11-29, and the hourly maintenance
+sweep failed most hours. The review used pg-analyser (a Postgres report tool,
+run against the database as superuser), `pg_stat_statements` snapshots ten
+minutes apart, and the sync logs. Statistics covered about 12 days, from
+2026-11-20. At the end the store held 2,897,075 messages.
+
+| Finding | Cause | Change | Result |
+|---|---|---|---|
+| Every sweep re-sent rows it had already stored | The checkpoint read hit PostgREST's row cap | Paged reads | First sweep after the fix: 1.494 s, 6 rows |
+| Hourly card-reference refresh cancelled at 60 s | A view filter with no index under it | Partial index (migration 065) | 87.6 s -> 3.6 s |
+| `messages` 38 GB, about two thirds free space | Weeks of re-sent upserts and the cutover's rewrites | `VACUUM FULL` with the writers stopped | 11 GB |
+| Client backends wrote 42% of relation buffers | Background writer capped at its default page limit | Writer and WAL settings | Re-measured after a day (pending) |
+
+### Checkpoint reads past PostgREST's row cap
+
+The ingester read every checkpoint with one `GET /ingest_state`. The stack sets
+`PGRST_DB_MAX_ROWS=10000`, and PostgREST documents `db-max-rows` as "a hard
+limit to the number of rows PostgREST will fetch"[^pgrst-config]. A larger
+result comes back as the first 10,000 rows with a 200, not an error. The table
+held 13,822 checkpoints across three machines: the unpaged read returned
+10,000, a paged read 13,822 in three pages. Every file whose checkpoint fell
+outside the first 10,000 looked new, so each sweep re-sent it from offset 0,
+and the work-ledger rows were re-sent whole. One sweep stored 133,976 session
+rows, 56,181 loop rows and 2,706 ledger rows, nearly all of them already
+stored.
+
+| `pg_stat_statements`, one window | Before the fix (13 min) | After (7 min) |
+|---|---|---|
+| `messages` upserts | 4,743 calls, 637 s | 393 calls, 20.5 s |
+| Tool-call refreshes (delete and re-insert per session) | 4,628 calls, 173 s | 393 calls, 7.1 s |
+
+The no-op trigger from migration 061 kept identical rows out of the heap, but
+every upsert still paid for the conflict lookup, the trigger and the
+per-session tool-call refresh. Over the 12 days `tool_calls` took 84.6M inserts
+and 83.5M deletes on 1.1M live rows. The ingester now reads checkpoints in
+keyset pages of 5,000, ordered by the key (`path=gt.<last>`), and a test
+against a fake server that cuts results at 10,000 rows failed before the change.
+Any unpaged read of a growing table through PostgREST has the same problem
+once it passes the cap, and only the client can notice.
+
+### A view filter with no index under it
+
+The card-reference refresh reads typed user messages (`role = 'user' AND kind =
+'message'`), about 112,000 of 2.9M rows. With no index on those columns it
+scanned the whole heap and evaluated a `content` pattern on every row first,
+which read each row's TOAST value: `EXPLAIN ANALYZE` took 87.6 s, over the
+60-second budget, so the refresh rolled back each hour. The sweep then exited,
+and the three snapshot refreshes after it in the same sweep did not run either. A
+partial index on exactly that predicate (8.6 MB) brought the refresh to 3.6 s,
+and the sweep now runs every refresh and exits non-zero at the end if one
+failed.
+
+### Free space after the churn
+
+`pgstattuple_approx` before the rewrite:
+
+| Relation | Size | Free space |
+|---|---|---|
+| `messages` heap | 12.9 GB | 69.7% |
+| `messages` TOAST | 25.3 GB | 62.9% |
+| `tool_calls` heap | 2.7 GB | 60.7% |
+
+`n_dead_tup` was 0 on both tables. Plain `VACUUM` marks space for reuse and
+returns it to the operating system only from empty pages at the end of the
+file; reclaiming the rest takes a command that writes a new copy of the
+table[^pg-vacuum]. Every sequential scan still read the whole 12.9 GB heap: the
+hourly usage refresh spent 21.6 s of its query in one, at 41-48 s per call
+against the 60-second budget.
+
+With the sync timers, the embedding worker and the summariser stopped, `VACUUM
+FULL messages` took 9m16s and `VACUUM FULL tool_calls` 51 s, and the `ANALYZE`
+afterwards 9 min. `messages` went from 38 GB to 11 GB (heap 12 GB -> 2,892
+MB, TOAST 24 GB -> 6,825 MB, indexes 2,332 -> 1,841 MB). Row count, a
+`bt_index_check` of both primary keys and a check for orphaned embedding rows
+matched after the rewrite. The first usage refresh afterwards took 24.6 s.
+
+Postgres 19, which this store runs, also has `REPACK (CONCURRENTLY)`: it
+holds `ACCESS EXCLUSIVE` only while it swaps the files, applies the
+concurrent changes it captured through logical decoding, and needs a primary
+key or an index-based replica identity[^pg-repack]. It was not tried here. The
+writers were stopped for about 15 minutes, and a client that hit the lock in
+that time retried on its next sweep.
+
+### Buffer writes and checkpoints
+
+`pg_stat_io` over the 12 days: client backends wrote 96.6M of the 230.9M
+relation buffers written in normal context (42%), the background writer
+91.0M, the checkpointer 42.7M. `pg_stat_bgwriter.maxwritten_clean`, the
+number of times the background writer stopped a cleaning round at its page
+limit, was 673,804. The Postgres documentation says that large numbers of
+writes by client backends could indicate misconfigured shared buffers or
+checkpointer[^pg-stat-io], and that a background writer that writes less
+leaves more writes to server processes, "delaying interactive
+queries"[^pg-bgwriter]. 33% of checkpoints were requested because WAL
+reached `max_wal_size` (1 GB).
+
+The stack now runs `bgwriter_lru_maxpages = 1000` (default 100),
+`bgwriter_lru_multiplier = 4.0` (default 2.0) and `max_wal_size = 4GB`, and
+the shared statistics were reset after the change. Whether the client share
+fell is not measured yet; the re-ingest fix alone removed most of the write
+volume, so a lower share would not separate the two changes.
+
+### Search latency through the review
+
+The 29-query search set from the cold-cache lab, two passes, run three times:
+
+| When | Pass 1 p50 / p90 | Pass 2 p50 / p90 |
+|---|---|---|
+| Before the re-ingest fix | 2724.1 / 6079.0 ms | 362.1 / 1215.6 ms |
+| After the fix | 1971.7 / 5476.6 ms | 290.4 / 807.6 ms |
+| After `VACUUM FULL` and a restart, 1,485 embeddings queued | 1150.7 / 2658.5 ms | 423.8 / 1135.3 ms |
+
+One run each, minutes apart, and the third began on a cold buffer pool while
+the embedding worker caught up on the rows queued during the window. Pass 1 fell
+each time; pass 2 rose in the third run. Neither change is separated from the
+other by these runs.
+
 ## Access model
 
 Reads are open on the LAN (local area network) and tailnet; writes always require a bearer token;
@@ -621,6 +746,11 @@ to 21 GB; rebuilding `messages_fts_gin` with `fastupdate = false` brought that
 index back to 1.5 GB in 11m48s, and moving vectors to `message_embeddings` took
 future embedding writes off `messages` entirely.
 
+On 2026-12-02 the table held 2,897,075 messages in 11 GB after `VACUUM FULL`
+(heap 2,892 MB, TOAST 6,825 MB, indexes 1,841 MB). The 38 GB before it was
+mostly free space inside the files, which `n_dead_tup` does not show: only
+`pgstattuple_approx` or a size estimate from `pg_stats` showed it.
+
 ## Decision guide
 
 ```dot
@@ -692,6 +822,12 @@ The same decision as a list:
 | 66 local sync processes (61 full sweeps) and 419 HTTP 504 / 5 HTTP 500 (`PGRST003`) in 500 PostgREST log lines | Process list, socket table and PostgREST container logs on 2026-11-30; fixed by a host-wide full-sweep `flock` and 15-minute CLI timeout | Measured |
 | Side-table embedding writes and `to_jsonb(OLD) - 'fts' = to_jsonb(NEW) - 'fts'` trigger leave `messages.n_tup_upd` and `xmin` unchanged; `NEW.fts` is `NULL` in a `BEFORE` trigger | Migration 058-062 regression test on `pgvector/pgvector:0.8.7-pg19`, plus a rollback-only production probe | Measured |
 | Post-cutover semantic search 200 in 1.40s; full-text search 17.3s cold, then 0.62-0.76s on the final three runs; all 2,498,242 pre-existing vectors preserved | Live requests and exact count checks after migrations 058-062 | Measured |
+| PostgREST returned 10,000 of 13,822 checkpoints with a 200; sweeps re-sent stored rows | Unpaged and paged reads of `ingest_state` compared; sync logs by day; `pg_stat_statements` snapshots before and after the fix (2026-12-02) | Measured |
+| Card-reference refresh 87.6 s -> 3.6 s with a partial index | `EXPLAIN ANALYZE` of the old plan; timed RPC after migration 065 | Measured |
+| `messages` 38 GB -> 11 GB, heap 69.7% and TOAST 62.9% free before | `pgstattuple_approx` and `pg_relation_size` before and after `VACUUM FULL`; row count, `bt_index_check` of both primary keys and an orphan check after | Measured |
+| Client backends wrote 42% of relation buffers; background writer at its page limit 673,804 times | `pg_stat_io` and `pg_stat_bgwriter` over 12 days, before the settings change | Measured |
+| New background writer and WAL settings lower the client share | Statistics reset 2026-12-02; not re-read yet | Not tested |
+| `REPACK (CONCURRENTLY)` as the online alternative | Postgres 19 documentation only | Not tested |
 | Vector search quality vs FTS | No side-by-side relevance evaluation was run | Not tested |
 
 ## Related docs
@@ -716,3 +852,8 @@ The same decision as a list:
 [^pg-createindex]: PostgreSQL, "CREATE INDEX," PostgreSQL Documentation. https://www.postgresql.org/docs/current/sql-createindex.html
 [^pg-trigger-def]: PostgreSQL, "Overview of Trigger Behavior," PostgreSQL Documentation. https://www.postgresql.org/docs/current/trigger-definition.html
 [^pgrst-pool]: PostgREST, "Connection Pool," PostgREST 14 Documentation. https://docs.postgrest.org/en/v14/references/connection_pool.html
+[^pgrst-config]: PostgREST, "Configuration - db-max-rows," PostgREST Documentation. https://docs.postgrest.org/en/stable/references/configuration.html
+[^pg-vacuum]: PostgreSQL, "Routine Vacuuming," PostgreSQL Documentation. https://www.postgresql.org/docs/current/routine-vacuuming.html
+[^pg-repack]: PostgreSQL, "REPACK," PostgreSQL 19 Documentation. https://www.postgresql.org/docs/current/sql-repack.html
+[^pg-stat-io]: PostgreSQL, "The Cumulative Statistics System - pg_stat_io," PostgreSQL Documentation. https://www.postgresql.org/docs/current/monitoring-stats.html
+[^pg-bgwriter]: PostgreSQL, "Resource Consumption - Background Writer," PostgreSQL Documentation. https://www.postgresql.org/docs/current/runtime-config-resource.html
