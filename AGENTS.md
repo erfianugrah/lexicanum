@@ -625,3 +625,9 @@ The status half was circular in CI: it compared two generated files. If you reac
 this again, first answer "verified by whom, against what?" - for a private lab and a
 public site, the honest answer is that the author is the guarantor and the evidence
 table is how that is declared.
+
+## Loop run history
+
+Moved from the dotfiles `self-correcting-loop` skill (2026-12-03, dotfiles#780): the skill keeps the generic rule, the evidence lives here.
+
+2026-08-08: a task said "unify the four primitives these two migration guides share"; the second guide shared none, and every sensor written from that sentence was satisfiable only by fabricating the agreement. Premise sensors (kind: premise) exist because of this run.
