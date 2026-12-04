@@ -41,9 +41,13 @@ commit than `ba5f88c`.[^pgmig-pg17-live] The sections on
 [a source with network restrictions on](#a-source-with-network-restrictions-on-rr12)
 and [a source with the IPv4 (Internet Protocol version 4) add-on](#a-source-with-the-ipv4-add-on-rr13)
 come from supabase-lab replica-routing RR10 to RR13 (2026-11-10 and 2026-11-11),
-which created subscriptions with plain SQL (Structured Query Language) rather than through pgmig. Nothing else here
-was re-run for this page; the evidence table at the end splits documented from
-measured.
+which created subscriptions with plain SQL (Structured Query Language) rather than through pgmig. The `replicate`
+refusal of `copyData: false`, the `doctor` target checks, the `upgrade doctor`
+carry-over warnings and `upgrade verify --integrity` are read from pgmig commit
+[`027aa71`](https://github.com/erfianugrah/pgmig/tree/027aa71) (2026-12-03) and
+are documented behaviour, not re-run.[^pgmig-changelog-027aa71][^pgmig-readme-027aa71]
+Nothing else here was re-run for this page; the evidence table at the end
+splits documented from measured.
 
 **TL;DR**
 
@@ -174,10 +178,10 @@ schemas need a dump/restore run inside the write stop.
 
 | Command | What it does | Gate behaviour |
 |---|---|---|
-| `doctor` | Readiness report: connection shape, versions, `wal_level`, replica identity, extension diff, cross-schema FKs, foreign slots, SQL-level GUC overrides, and (Supabase source, valid access token) the source's network restrictions against the target's outbound address | read-only; `--source-only` for before the target exists |
+| `doctor` | Readiness report: connection shape, versions, `wal_level`, replica identity, extension diff, cross-schema FKs, foreign slots, SQL-level GUC overrides, and (Supabase source, valid access token) the source's network restrictions against the target's outbound address. With a reachable target it also compares the two: the target's lock-table capacity against the relations the schema load creates, default locale and the collations behind indexed columns, and processor architecture. Warns on `copyData: false` | read-only; `--source-only` for before the target exists |
 | `bootstrap` | Target preparation: extensions, roles, schema, optionally auth rows | preview by default; `--confirm` mutates |
 | `preflight` | Hard-gate checks: `CREATE SUBSCRIPTION` grant, replication capacity, a replica identity on every published table | fails closed |
-| `replicate` | Empty publication plus `ADD TABLE` (never `FOR ALL TABLES`, which needs superuser), slot, subscription with `copy_data=true`. Refuses service-owned tables (`auth`, `storage`, `realtime`, `supabase_functions`, `supabase_migrations`, `vault`) and refuses to start while another subscription's initial-copy slot is on the source | re-running issues `REFRESH PUBLICATION` for a newly added table |
+| `replicate` | Empty publication plus `ADD TABLE` (never `FOR ALL TABLES`, which needs superuser), slot, subscription with `copy_data=true`. Refuses service-owned tables (`auth`, `storage`, `realtime`, `supabase_functions`, `supabase_migrations`, `vault`) and refuses to start while another subscription's initial-copy slot is on the source. Refuses `replication.copyData: false`, before creating anything, unless run with `--confirm-target-aligned` | re-running issues `REFRESH PUBLICATION` for a newly added table |
 | `watch` | Polls `pg_subscription_rel` until every table is `r`, with live copy percentage | aborts on retained WAL over the watchdog threshold or slot `wal_status='lost'`; rising apply or sync error counts only log a warning, and the sync timeout (`watchdog.syncTimeoutMin`, 240 min by default) ends the wait |
 | `reconcile` | Chunked checksum, 256 buckets by default: one scan per side, bucket by primary-key hash, drill only the mismatched buckets | authoritative only after writes stop |
 | `cutover` | Samples WAL LSN (log sequence number) twice, drains lag, `setval()`s every owned sequence. With `--with-auth-data`: dumps the source's `auth` rows, empties and reloads the target's auth tables in one transaction under `session_replication_role = replica`, then drops the subscription | refuses without the writes-stopped assertion on the autonomous path |
@@ -321,15 +325,30 @@ the in-place upgrade window before you take one. The underlying step is
 
 | Step | Command | What it produces |
 |---|---|---|
-| Audit | `upgrade doctor --to <version>` | read-only readiness report: extensions deprecated on the target major, `reg*` columns referencing system OIDs, foreign replication slots, roles on md5 password storage, and a downtime estimate from the database size. Exit 1 on a hard blocker |
-| Capture | `upgrade capture --out-dir capture --max-gb <n>` | roles, schema and data dumped locally with a `manifest.json`; refuses to capture past the size limit unless forced; `--with-auth-data` for a Supabase source |
+| Audit | `upgrade doctor --to <version>` | read-only readiness report: extensions deprecated on the target major, `reg*` columns referencing system OIDs, foreign replication slots, roles on md5 password storage, and a downtime estimate from the database size. Runs on a PG13 or PG14 source too. Warn-only carry-over checks: the collation record with a `REINDEX` plan, lock-table headroom (warns at 50%), freeze debt and, when physical replicas stream from the source, the hot-standby parameters. Exit 1 on a hard blocker |
+| Capture | `upgrade capture --out-dir capture --max-gb <n>` | roles, schema and data dumped locally with a `manifest.json`; refuses to capture past the size limit unless forced; `--with-auth-data` for a Supabase source. Runs `upgrade doctor` first, and a hard blocker stops the capture (`--skip-doctor` opts out, `--to <major>` defaults to 17) |
 | Lab | `upgrade lab --capture-dir capture --runs 3 --keep` | starts an old-version and a new-version container, snapshots the old data directory, runs `pg_upgrade --link` N times with a fresh snapshot per run, then `ANALYZE`, and prints the timings. `--keep` leaves both containers up for the verify step; `--seed-gib` inserts fixture data instead of real data; `--prod-bytes` extrapolates the production window |
-| Verify | `upgrade verify` | pre-upgrade copy at `SOURCE_DB_URL` against the upgraded cluster at `TARGET_DB_URL`, through the same chunked-checksum reconcile, plus extension versions, auth schema sanity and md5-role status. Exit 0 only when the data is identical |
+| Verify | `upgrade verify` | pre-upgrade copy at `SOURCE_DB_URL` against the upgraded cluster at `TARGET_DB_URL`, through the same chunked-checksum reconcile, plus extension versions, auth schema sanity and md5-role status, and ends with a per-table summary (`OK`, `DIFF` or `MISSING`). Exit 0 only when the data is identical; with `--integrity`, a `FAIL` from the gate below exits 1 too |
 
 The lab is the only phase that needs Docker; the audit and the capture run
 anywhere `psql` does. Because verify is the reconcile engine, a pass there means
 the same thing a pass before cutover means - the two sides checksum identical
 under the same GUC (grand unified configuration) pinning.
+
+A checksum reconcile cannot see damage that only breaks other code paths, so
+`upgrade verify --integrity` adds six read-only checks on the upgraded cluster.
+Each prints `OK`, `WARN`, `FAIL` or `NOT RUN`, and only `FAIL` makes verify exit
+1.[^pgmig-readme-027aa71] The checks run against the one database in
+`TARGET_DB_URL`, so run verify once per database.
+
+| Check | What it looks at |
+|---|---|
+| `amcheck` | `bt_index_check` with `heapallindexed` on every B-tree index of the user schemas, 15 min budget per phase (`--amcheck-budget`); `--heap` adds `verify_heapam`. The extension is never created unless `--install-amcheck` is passed (superuser, dropped again after the run); otherwise the check is `NOT RUN` |
+| `sequences` | every column-owned sequence (serial and identity) at or above its column's maximum |
+| `invalid-indexes` | `pg_index.indisvalid` or `indisready` false |
+| `collation` | recorded collation versions against the installed ones; a mismatch means indexes on text columns need a `REINDEX` |
+| `server-log` | SQLSTATE `XX000`, `XX001` and `XX002` and corruption messages such as `uncommitted xmin` and `invalid page in block` in the server log; `NOT RUN` without log access |
+| `freeze` | `age(datfrozenxid)` per database, appended with a timestamp to `<out-dir>/freeze-progress.json`; a re-run at least 24 h later `FAIL`s when it did not advance although the age is past `autovacuum_freeze_max_age` |
 
 ## Rollback, by phase
 
@@ -346,6 +365,22 @@ Set it up after `reconcile` passes and before the repoint; roll back inside the
 window by stopping writes on the target, draining the reverse lag, repointing at
 the source, and tearing down both directions. It is not active-active: only one
 side ever takes application writes.
+
+`replicate` on the reverse config needs `--confirm-target-aligned`. With
+`copyData: false` nothing is copied and the stream starts at the slot that
+`replicate` creates when it runs, so a target cloned, restored or dumped from a
+source that kept taking writes never receives the commits between its load and
+the slot.[^pgmig-changelog-027aa71] In pgmig's live Postgres 16 test the commit
+made after the clone never arrived, `replicate` and `watch` reported nothing and
+only `reconcile` failed. The flag asserts that the target already equals the
+source with no commit landing before the slot exists, which holds for the
+drained reverse replication (writes stopped, lag drained, `reconcile` passed,
+app not yet repointed) and not for a cloned target, which keeps
+`copyData: true`. Without the flag `replicate` refuses before it creates a
+publication, slot or subscription, and `doctor` warns on `copyData: false`;
+the default `copyData: true` path is unchanged.[^pgmig-guard-027aa71] pgmig
+cannot see how the target was loaded, so the flag is an assertion and the
+ordering is the operator's.
 
 ## Postgres 15 to 17 live runs, 2026-11-09
 
@@ -752,6 +787,9 @@ Text fallback:
 | `watch` aborts on the WAL watchdog and on `wal_status='lost'` | pgmig `README.md` command table and the scale harness's `WATCHDOG_FIRE=1` negative mode, which exits non-zero if the abort does not fire |
 | A write that continues through cutover makes the lag gate fail | The scale harness's `WRITE_THROUGH_CUTOVER=1` mode, which asserts the `lag did not drain` failure |
 | A STORED generated column is the initial-copy bottleneck | pgmig's large-scale rehearsal, reported in `README.md` and repeated in the companion upgrade guide (about 7x slower copy) |
+| `replicate` refuses `copyData: false` without `--confirm-target-aligned`, and a target cloned from a live source missed the commit made after the clone | documented: pgmig [`CHANGELOG.md`](https://github.com/erfianugrah/pgmig/blob/027aa71/CHANGELOG.md) and [`src/steps/copy-data-guard.ts`](https://github.com/erfianugrah/pgmig/blob/027aa71/src/steps/copy-data-guard.ts) at `027aa71`; the missed commit is pgmig's own live Postgres 16 test, not re-run here |
+| `doctor` compares the target's lock-table capacity, locale and collations and CPU architecture; `upgrade doctor` runs on PG13 and PG14 sources and warns on collations, lock-table headroom, freeze debt and standby parameters | documented: pgmig [`CHANGELOG.md`](https://github.com/erfianugrah/pgmig/blob/027aa71/CHANGELOG.md) and [`README.md`](https://github.com/erfianugrah/pgmig/blob/027aa71/README.md) at `027aa71`; not re-run here |
+| `upgrade verify --integrity` runs six read-only checks and only `FAIL` exits 1 | documented: pgmig [`README.md`](https://github.com/erfianugrah/pgmig/blob/027aa71/README.md) "Integrity gate" at `027aa71`; not re-run here |
 | Cross-region row hashes match only because the GUCs are pinned | pgmig `skills/pgmig/SKILL.md` and the reconcile implementation; the cross-region pass itself is the region guide's measured run |
 | DDL on the source stalls the stream until the same DDL is applied on the target | supabase-lab W15, cited in both companion guides (about 6.1 s to resume with backfill) |
 | `watch` warns on rising apply or sync error counts and does not abort on them | [`src/steps/watch.ts`](https://github.com/erfianugrah/pgmig/blob/ba5f88c/src/steps/watch.ts) at `ba5f88c` (a `log.warn`, then the sync timeout); measured 2026-11-09, when `watch` warned through `sync_error_count` 16 until the harness's 30 min limit ([research note](https://github.com/erfianugrah/pgmig/blob/cd29532/docs/research/2026-11-09-pg15-to-17-live.md)) |
@@ -781,6 +819,9 @@ are operator decisions in the RUNBOOK. No run set them.
 [^pgmig-pg17-live]: pgmig, "docs/research/2026-11-09-pg15-to-17-live.md," GitHub, commit `cd29532`. https://github.com/erfianugrah/pgmig/blob/cd29532/docs/research/2026-11-09-pg15-to-17-live.md
 [^pgmig-replicate]: pgmig, "src/steps/replicate.ts," GitHub, commit `cd29532`. https://github.com/erfianugrah/pgmig/blob/cd29532/src/steps/replicate.ts
 [^pgmig-no-timeout]: pgmig, "src/db.ts (withNoStatementTimeout)," GitHub, commit `cd29532`. https://github.com/erfianugrah/pgmig/blob/cd29532/src/db.ts
+[^pgmig-changelog-027aa71]: pgmig, "CHANGELOG.md," GitHub, commit `027aa71`. https://github.com/erfianugrah/pgmig/blob/027aa71/CHANGELOG.md
+[^pgmig-readme-027aa71]: pgmig, "README," GitHub, commit `027aa71`. https://github.com/erfianugrah/pgmig/blob/027aa71/README.md
+[^pgmig-guard-027aa71]: pgmig, "src/steps/copy-data-guard.ts," GitHub, commit `027aa71`. https://github.com/erfianugrah/pgmig/blob/027aa71/src/steps/copy-data-guard.ts
 [^sb-timeouts]: Supabase, "Timeouts," Supabase Docs. https://supabase.com/docs/guides/database/postgres/timeouts
 [^pg-logical]: PostgreSQL Global Development Group, "Logical replication," PostgreSQL 17 Documentation. https://www.postgresql.org/docs/current/logical-replication.html
 [^pg-upgrade]: PostgreSQL Global Development Group, "pg_upgrade," PostgreSQL 17 Documentation. https://www.postgresql.org/docs/current/pgupgrade.html
