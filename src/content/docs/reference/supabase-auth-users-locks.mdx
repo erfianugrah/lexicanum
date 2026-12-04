@@ -109,6 +109,21 @@ The same arithmetic applies in the other direction, and it catches migrations th
 
 An idle transaction that has merely read the table is enough, because `ACCESS EXCLUSIVE` conflicts with every lock including `ACCESS SHARE`.[^pg-locking] A migration author cannot see the other sessions on the project, which is why `pg_stat_activity` is worth reading before the deploy rather than after.
 
+## What `lock_timeout` bounds
+
+The lock-queue runs behind this section, including the PgBouncer arms, are written up in [Postgres lock queue behind ACCESS EXCLUSIVE](/reference/postgres-lock-queue-and-lock-timeout/).
+
+Every blocking probe above set a `lock_timeout`, which limits each statement's wait for its own lock and not the transaction's total blocking time. A lock a statement already holds stays until the transaction ends, so in a migration of K `ALTER TABLE` statements on K tables the readers of the first table wait through every later statement's wait as well, up to about K x T for a `lock_timeout` of T. The lock-queue experiment (LQ01) measured it on local Docker, not on a managed project: Postgres 17.11 with no pooler, K tables each with one open reader holding `ACCESS SHARE`, and the readers released one by one so that each statement waited about 0.85 T and no timeout fired. K = 3 and T = 2 s, three runs each:
+
+| Setting | Migration committed after, ms | Readers of the first table blocked, ms | Readers of the last table blocked, ms |
+|---|---|---|---|
+| `SET lock_timeout` | 5,104 / 5,132 / 5,104 | 5,100 / 5,113 / 5,080 | 1,695 / 1,712 / 1,670 |
+| `SET LOCAL lock_timeout` | 5,102 / 5,112 / 5,103 | 5,082 / 5,109 / 5,068 | 1,660 / 1,705 / 1,688 |
+
+When the last statement did time out (`SET LOCAL`, K = 3, T = 2 s, the last reader never released), `55P03` came after 5,405 / 5,406 / 5,407 ms and the readers of the first table were blocked for 5,384 / 5,392 / 5,404 ms, against 1,997 / 1,977 / 1,997 ms for the last statement's own wait. `statement_timeout` alone behaved the same per statement and failed with `57014` (5,406 / 5,409 / 5,422 ms in the same shape). Three statements sent as one simple-query message under a 1 s `statement_timeout` committed after 2,561 / 2,554 / 2,555 ms, so the timeout was not applied to the message as a whole. Size a migration of K statements as K x T of possible blocking, or split it into separate transactions. The 0.85 factor is the module's choice, so the K x T ceiling is approached by construction; the host was shared and its load average ran from 8.4 to 40.3, which makes latencies under a second noise there.
+
+A plain `SET` also outlives the transaction. After `COMMIT` the session still read `lock_timeout` 1s or 2s where the migration had used `SET`, and 0 where it had used `SET LOCAL` (3 of 3 in each cell, LQ01). Through a transaction-mode pooler the leftover lands on the next client: LQ04 put two clients on one server connection of a local PgBouncer 1.25.2 (transaction mode, pool size 1 for the role), and a client that ran `SET lock_timeout = '1234ms'` outside a transaction and disconnected left the next client reading `1234ms` (3 of 3). After `BEGIN; SET LOCAL lock_timeout = '1234ms'; COMMIT` the next client read `0` (3 of 3). The PgBouncer configuration page says `server_reset_query` "is not used" with transaction pooling.[^pgb-config] Supavisor, the hosted transaction pooler, was not measured, and the managed-project probes above went through the session pooler.
+
 ## What this did not settle
 
 - The FK (foreign key) was never added to `auth.users` itself, because the platform restricts DDL (data definition language) on the `auth` schema. The lock arithmetic is a Postgres-level property of the reference, so the module used a public table and measured the lock the statement took on `auth.users` as the referenced table.
@@ -133,6 +148,8 @@ An idle transaction that has merely read the table is enough, because `ACCESS EX
 | Treat an FK to `auth.users` as a write dependency on the Auth server | The lock it takes is the one a sign-in's `UPDATE` needs, so an unrelated table's constraint can stop authentication; the FK is a data-integrity choice as well, but the write dependency is the part that can stop sign-in | [AL01a](https://github.com/erfianugrah/supabase-lab/blob/d769b38/experiments/auth-users-locks/tests/al01-fk-add-locks.ts), [AL01b](https://github.com/erfianugrah/supabase-lab/blob/d769b38/experiments/auth-users-locks/tests/al01-fk-add-locks.ts) |
 | Set `lock_timeout` on DDL that references `auth.users` | The probes fail in seconds with `55P03` rather than hanging, which is how the block was found; without one a statement waits with no upper bound | [AL01b](https://github.com/erfianugrah/supabase-lab/blob/d769b38/experiments/auth-users-locks/tests/al01-fk-add-locks.ts) |
 | Rehearse the migration against a project that takes sign-ins, and sign in while it runs | The visible symptom is a hung client, not an error the migration reports: the constraint applied cleanly and a real sign-in hung until its client gave up | [AL01c](https://github.com/erfianugrah/supabase-lab/blob/d769b38/experiments/auth-users-locks/tests/al01-fk-add-locks.ts) |
+| Size a multi-statement migration as K x `lock_timeout`, or split it | Three statements in one transaction at a 2 s `lock_timeout` held the first table's lock for 5,100 ms with no timeout firing, and when the last one timed out the first table's readers had been blocked 5,384 to 5,404 ms. Local Postgres 17.11, readers released on a schedule, no managed project | [LQ01](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/lock-queue/tests/lq01-lock-timeout.ts) |
+| Set `lock_timeout` with `SET LOCAL` inside the migration's transaction | After `COMMIT` a plain `SET` left the session at 1s or 2s and `SET LOCAL` left 0 (3 of 3); on a local PgBouncer in transaction mode the next client read a leaked `1234ms` after a plain `SET` and `0` after `SET LOCAL`. Supavisor was not measured | [LQ01](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/lock-queue/tests/lq01-lock-timeout.ts), [LQ04](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/lock-queue/tests/lq04-safe-migration.ts) |
 | Check for idle-in-transaction sessions holding a read before DDL on a busy table | One idle reader holding `ACCESS SHARE` blocked an `ADD COLUMN` until it committed | [AL03a](https://github.com/erfianugrah/supabase-lab/blob/d769b38/experiments/auth-users-locks/tests/al03-idle-txn-blocks.ts), [AL03b](https://github.com/erfianugrah/supabase-lab/blob/d769b38/experiments/auth-users-locks/tests/al03-idle-txn-blocks.ts) |
 | Do not plan a plan upgrade as the fix | The lock modes were identical on Free, Pro and Team, so a bigger instance changes the scan's duration, not the lock it takes | [AL01a](https://github.com/erfianugrah/supabase-lab/blob/d769b38/experiments/auth-users-locks/tests/al01-fk-add-locks.ts) |
 
@@ -151,6 +168,8 @@ The experiment is [`experiments/auth-users-locks`](https://github.com/erfianugra
 | `VALIDATE CONSTRAINT` holds `ROW SHARE` on `auth.users`, not `SHARE ROW EXCLUSIVE` | Measured, [AL02b](https://github.com/erfianugrah/supabase-lab/blob/d769b38/experiments/auth-users-locks/tests/al02-not-valid-validate.ts), `AccessShareLock, RowShareLock` |
 | The same sign-in-shaped `UPDATE` succeeds through `VALIDATE` | Measured, [AL02c](https://github.com/erfianugrah/supabase-lab/blob/d769b38/experiments/auth-users-locks/tests/al02-not-valid-validate.ts) |
 | An idle-in-transaction reader blocks an `ADD COLUMN`, and committing releases it | Measured, [AL03a](https://github.com/erfianugrah/supabase-lab/blob/d769b38/experiments/auth-users-locks/tests/al03-idle-txn-blocks.ts), [AL03b](https://github.com/erfianugrah/supabase-lab/blob/d769b38/experiments/auth-users-locks/tests/al03-idle-txn-blocks.ts), both `55P03` then success |
+| A `lock_timeout` bounds each statement's wait, not the migration: 3 statements at 2 s held the first table's lock for about 5.1 s | Measured, [LQ01](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/lock-queue/tests/lq01-lock-timeout.ts), local Postgres 17.11, 3 runs per cell, 2026-12-03 |
+| A plain `SET lock_timeout` leaks to the next client of a transaction-mode PgBouncer and `SET LOCAL` does not | Measured, [LQ04](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/lock-queue/tests/lq04-safe-migration.ts), local PgBouncer 1.25.2, pool size 1, 3 of 3 each, 2026-12-03 |
 | A profile table references `auth.users` in Supabase's own guidance | Documented, not tested[^sb-user-data] |
 | The lock modes Postgres assigns to each form | Documented[^pg-altertable] |
 
@@ -166,6 +185,8 @@ The experiment is [`experiments/auth-users-locks`](https://github.com/erfianugra
 | AL02c | auth-users-locks | [`al02-not-valid-validate.ts`](https://github.com/erfianugrah/supabase-lab/blob/d769b38/experiments/auth-users-locks/tests/al02-not-valid-validate.ts) | none published |
 | AL03a | auth-users-locks | [`al03-idle-txn-blocks.ts`](https://github.com/erfianugrah/supabase-lab/blob/d769b38/experiments/auth-users-locks/tests/al03-idle-txn-blocks.ts) | none published |
 | AL03b | auth-users-locks | [`al03-idle-txn-blocks.ts`](https://github.com/erfianugrah/supabase-lab/blob/d769b38/experiments/auth-users-locks/tests/al03-idle-txn-blocks.ts) | none published |
+| LQ01 | lock-queue | [`lq01-lock-timeout.ts`](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/lock-queue/tests/lq01-lock-timeout.ts) | [`run-2026-12-03T06-14-25-696Z`](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/lock-queue/out/2026-12-03/run-2026-12-03T06-14-25-696Z.facts.md) |
+| LQ04 | lock-queue | [`lq04-safe-migration.ts`](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/lock-queue/tests/lq04-safe-migration.ts) | [`run-2026-12-03T07-02-34-708Z`](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/lock-queue/out/2026-12-03/run-2026-12-03T07-02-34-708Z.facts.md) |
 
 ## Related docs
 
@@ -178,3 +199,4 @@ The experiment is [`experiments/auth-users-locks`](https://github.com/erfianugra
 [^pg-createtable]: PostgreSQL Global Development Group, "CREATE TABLE," PostgreSQL Documentation. https://www.postgresql.org/docs/current/sql-createtable.html
 [^pg-locking]: PostgreSQL Global Development Group, "Explicit locking," PostgreSQL Documentation. https://www.postgresql.org/docs/current/explicit-locking.html
 [^sb-user-data]: Supabase, "User Management," Supabase Docs. https://supabase.com/docs/guides/auth/managing-user-data
+[^pgb-config]: PgBouncer, "Configuration," PgBouncer Documentation, `server_reset_query`. https://www.pgbouncer.org/config.html

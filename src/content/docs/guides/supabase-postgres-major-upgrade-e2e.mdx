@@ -571,6 +571,52 @@ figures from a local Docker run on the same day, described under the table.
 | `pgcrypto` legacy ciphers | `pgp_sym_encrypt` data stored with `cipher-algo` bf, blowfish or cast5 | Before the upgrade, decrypt every stored value with a wrong passphrase: a value that decrypts is one of these ciphers. After it, decrypt with `ignore-cipher-failure=1` and re-encrypt with `cipher-algo=aes256`. The old image stored these ciphers unencrypted, so a wrong key decrypted them; the new image fails to decrypt by default with `encrypt error: Cipher cannot be initialized` (PG01). aes128, aes256, 3des and the default are unaffected. |
 | `btree_gist` NaN indexes | GiST indexes on `float4` / `float8` columns (`gist_float4_ops`, `gist_float8_ops`) whose table can hold NaN | Post-upgrade `REINDEX INDEX CONCURRENTLY` each one. On the old image 5 of 10 predicates (`float4`) and 7 of 10 (`float8`) counted differently from a sequential scan, with `x = 'NaN'` returning 0 of 50 rows; a stale index on the new image still disagreed on 3 and 5; after the reindex, 0 (PG03). |
 
+Collation version drift is a further check that the changelog does not name.
+Each database records the collation library version it was created or last
+refreshed under (`pg_database.datcollversion`), and a new connection to a
+database whose record differs from what the running server computes
+(`pg_database_collation_actual_version(oid)`) gets `WARNING: database "x" has a
+collation version mismatch`. A NULL record means the version is not tracked
+(`template0` on Debian images, and the `default` pseudo-collation on PG17), so
+compare only rows where it is not NULL, as the [pg-analyser
+notes](https://github.com/erfianugrah/pg-analyser/blob/7fd0dc4/AGENTS.md) do.
+The two versions differing does not say that an index is wrong. In a local
+Docker run of the [collation-drift
+experiment](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/collation-drift/RUNLOG.md)
+(CD01 to CD04: one image made the data directory and an image with another
+library started on it, PG 17 and PG 15), glibc 2.31 to 2.36 and 2.36 to 2.41
+changed the record and raised the warning, and no probe found a different sort
+order, a missed lookup or an amcheck error. glibc 2.27 to 2.36 missed 12,263 of
+15,000 keys that differ only in punctuation or spacing, and a unique index
+admitted 1,279 of 1,500 duplicate inserts of such keys (CD04). The ICU
+(International Components for Unicode) versions 67 to 72, 72 to 76 and 60 to 72
+missed 6,000 to 7,176 of 9,000 index lookups in
+a fixture that held the code points that moved, and nothing in an
+identifier-style fixture that held none of them (CD02; the identifier fixture
+is CD04). The three
+`supabase/postgres` builds in that run (17.6.1.141, 17.11.0.004 and
+17.11.0.018) all carry glibc 2.40 and ICU 75.1, so no pair of them drifts. What
+the platform's upgrade procedure does about collations was not measured.
+
+`ALTER DATABASE ... REFRESH COLLATION VERSION` ([collation version drift](/reference/postgres-collation-version-drift/)) rewrites the record and nothing
+else (CD03). Where the indexes were wrong, the missed-lookup counts after the
+refresh were exactly the counts before it, the index files were the same
+files, and the unique index kept admitting duplicates; only `REINDEX` of the
+btree indexes took them to 0 missed lookups and a clean `bt_index_check`. The
+[PostgreSQL documentation](https://www.postgresql.org/docs/17/sql-altercollation.html)
+says the refresh "does not actually check whether all affected objects have
+been rebuilt correctly". So check, rebuild, then refresh: run
+`bt_index_check(index, true)` on btree indexes over text columns, rebuild the
+ones that fail with `REINDEX INDEX CONCURRENTLY` (CD03 ran plain `REINDEX`; the
+concurrent form was not run in that experiment), then refresh. A unique index that already
+admitted duplicates fails `REINDEX` with `23505` until the duplicates are
+deleted (CD02). Refresh explicit collations separately, with
+`ALTER COLLATION ... REFRESH VERSION`: the database refresh left `pg_collation`
+at the old version and its first-use warning in place (CD03). amcheck ships in the
+platform image but is not in the set the `postgres` role may create (same
+pg-analyser notes), so on a hosted project the check may not be available to you
+and the rebuild is the step you can take.
+
 The queries that tell you whether the estimator and `ltree` caveats apply to
 you are in the platform doc; run them before the window rather than reading the
 caveat afterwards.[^sb-upgrading] The changelog carries detection queries for
@@ -672,6 +718,11 @@ holds the per-cell record.
       slots, custom roles with md5 passwords (`pg_authid.rolpassword LIKE
       'md5%'`), unused indexes / bloat (smaller database = shorter window). The
       dashboard surfaces hard blockers on the upgrade screen itself.[^sb-upgrading]
+- [ ] Compare `pg_database.datcollversion` with
+      `pg_database_collation_actual_version(oid)` for every database whose
+      record is not NULL, so that a mismatch already present before the window
+      is not blamed on it; the check-rebuild-refresh order is in the caveats
+      above (CD01, CD03).
 
 #### T-1 day
 
@@ -721,6 +772,9 @@ holds the per-cell record.
 - [ ] `REINDEX INDEX CONCURRENTLY` any `btree_gist` index on a `float4` / `float8`
       column that can hold NaN, and decrypt-and-re-encrypt any bf / blowfish /
       cast5 values (caveat table above; PG03, PG01).
+- [ ] Run the collation comparison again; a mismatch that was not there before
+      the window means check and `REINDEX` the btree indexes over text columns
+      before refreshing the record (caveats above; CD03).
 - [ ] Check extension versions and the slow-query log for plan regressions.
 - [ ] Re-enable writes.
 
@@ -1114,6 +1168,27 @@ psql --single-transaction -v ON_ERROR_STOP=1 -d "$TGT" \
   -c 'SET session_replication_role = replica' -f auth.sql
 ```
 
+A `--single-transaction` restore holds every lock it takes until the final
+`COMMIT`, so a schema with enough tables stops it on the shared lock table
+instead of on time. In the lock-table experiment (LT02, local Docker,
+`supabase/postgres` 17.6, `max_connections` 90 as on a hosted Small project
+(compute-disk D01) and `max_locks_per_transaction` 64, the image default) a
+schema-only dump of plain tables restored with `psql --single-transaction` passed at
+2,350 tables and failed at 2,400 (the search stepped by 50) with `53200 out of
+shared memory` and the hint to raise `max_locks_per_transaction`;
+`pg_restore --single-transaction` failed inside the same bracket. A table there
+had an identity primary key, so five relations (table, key index, sequence,
+TOAST (The Oversized-Attribute Storage Technique) table and its index) and five
+lock-table entries. The stock `postgres`
+17.11 image failed in a bracket of 1,700 to 1,750 because that minor also locks
+a constraint and a type object per `CREATE TABLE`; why was not investigated.
+`max_locks_per_transaction` 256 moved the 17.6 bracket to 8,900 to 8,950. The
+default of the setting on each hosted size was not measured, and the [Supabase
+docs](https://supabase.com/docs/guides/database/custom-postgres-config) list it
+as a CLI-only override that restarts the database. Restores of tables with more
+indexes or constraints than the plain shape were not run, nor was a restore
+through a pooler.
+
 ```sql
 -- source: publication over the tables to move (enumerate; FOR ALL TABLES
 -- needs superuser)
@@ -1199,9 +1274,9 @@ copy's worth of WAL on the source.
 ## What to do about it
 
 Module ids are edge-resilience drills, platform-facts probes and the
-compute-disk, data-api-defaults, pg-minor-17-11, pg17-extensions,
-replica-routing, restore-paths, storage-surface and upgrade-integrity modules
-in
+collation-drift, compute-disk, data-api-defaults, lock-table, pg-minor-17-11,
+pg17-extensions, replica-routing, restore-paths, storage-surface and
+upgrade-integrity modules in
 [supabase-lab](https://github.com/erfianugrah/supabase-lab); "RUNBOOK" is
 pgmig's `docs/RUNBOOK.md`, a procedure rather than a measurement; "pgmig
 in-place harness" is the 2026-11-09 runs under [Measured in-place
@@ -1238,6 +1313,16 @@ upgrades](#measured-in-place-upgrades-2026-11-09).
   default (PG01, local Docker, 2026-10-10).
 - Compare the bucket's `storage.objects.name` values with the S3 endpoint's accepted key classes before an `aws s3 sync`: 22 of 40 keys tried were refused
   on put (SS02, 2026-10-10).
+- Compare each non-NULL `datcollversion` with
+  `pg_database_collation_actual_version(oid)` before and after the upgrade, and
+  refresh the record only after the btree indexes over text columns pass
+  `bt_index_check` or are rebuilt: the refresh rewrote the record and nothing
+  else (CD03, local Docker, 2026-12-03).
+- Count the tables before a `--single-transaction` schema restore on Path B: at
+  `max_connections` 90 and `max_locks_per_transaction` 64 the restore failed
+  with `53200` between 2,350 and 2,400 plain tables on 17.6 and between 1,700
+  and 1,750 on the stock 17.11 image (LT02, local Docker, 2026-12-03; no hosted
+  project was run).
 
 **Before either path: TimescaleDB hypertables and read replicas**
 
@@ -1401,10 +1486,15 @@ upgrades](#measured-in-place-upgrades-2026-11-09).
 
 | Module | Experiment | Test | Artifact |
 |---|---|---|---|
+| CD01 | collation-drift | [`cd01-mismatch-mechanics.ts`](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/collation-drift/tests/cd01-mismatch-mechanics.ts) | [`run-2026-12-03T06-39-46-298Z`](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/collation-drift/out/2026-12-03/run-2026-12-03T06-39-46-298Z.facts.md), [`run-2026-12-03T06-57-56-149Z`](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/collation-drift/out/2026-12-03/run-2026-12-03T06-57-56-149Z.facts.md), [`run-2026-12-03T07-14-30-962Z`](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/collation-drift/out/2026-12-03/run-2026-12-03T07-14-30-962Z.facts.md) |
+| CD02 | collation-drift | [`cd02-consequences.ts`](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/collation-drift/tests/cd02-consequences.ts) | the same three runs under [`out/2026-12-03`](https://github.com/erfianugrah/supabase-lab/tree/aa4ccf8/experiments/collation-drift/out/2026-12-03) |
+| CD03 | collation-drift | [`cd03-refresh-version.ts`](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/collation-drift/tests/cd03-refresh-version.ts) | the same three runs |
+| CD04 | collation-drift | [`cd04-metadata-only.ts`](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/collation-drift/tests/cd04-metadata-only.ts) | the same three runs |
 | D09 | compute-disk | [`d09-compute-resize-timing.ts`](https://github.com/erfianugrah/supabase-lab/blob/b047832/experiments/compute-disk/tests/d09-compute-resize-timing.ts) (2026-08-19); [2026-10-23 version](https://github.com/erfianugrah/supabase-lab/blob/154f585/experiments/compute-disk/tests/d09-compute-resize-timing.ts) | [`run-2026-10-23T07-56-13-302Z`](https://github.com/erfianugrah/supabase-lab/blob/154f585/experiments/compute-disk/out/2026-10-23/run-2026-10-23T07-56-13-302Z.facts.md) |
 | DD02 | data-api-defaults | [`dd02-pg-graphql.ts`](https://github.com/erfianugrah/supabase-lab/blob/2f1a73a/experiments/data-api-defaults/tests/dd02-pg-graphql.ts) | [`run-2026-10-09T23-58-24-538Z`](https://github.com/erfianugrah/supabase-lab/blob/6cefb4a/experiments/data-api-defaults/out/2026-10-09/run-2026-10-09T23-58-24-538Z.facts.md), [`run-2026-10-10T00-00-27-688Z`](https://github.com/erfianugrah/supabase-lab/blob/6cefb4a/experiments/data-api-defaults/out/2026-10-10/run-2026-10-10T00-00-27-688Z.facts.md) |
 | F06 | platform-facts | [`f06-upgrade-surface.ts`](https://github.com/erfianugrah/supabase-lab/blob/b047832/experiments/platform-facts/tests/f06-upgrade-surface.ts) | none published |
 | F07a | platform-facts | [`f07-eligibility-fleet.ts`](https://github.com/erfianugrah/supabase-lab/blob/48189f2/experiments/platform-facts/tests/f07-eligibility-fleet.ts) | [`run-2026-10-13T05-09-07-979Z`](https://github.com/erfianugrah/supabase-lab/blob/48189f2/experiments/platform-facts/out/2026-10-13/run-2026-10-13T05-09-07-979Z.facts.md) |
+| LT02 | lock-table | [`lt02-failure-points.ts`](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/lock-table/tests/lt02-failure-points.ts) | [`run-2026-12-03T06-15-08-879Z`](https://github.com/erfianugrah/supabase-lab/blob/aa4ccf8/experiments/lock-table/out/2026-12-03/run-2026-12-03T06-15-08-879Z.facts.md) |
 | PG01 | pg-minor-17-11 | [`pg01-pgcrypto.ts`](https://github.com/erfianugrah/supabase-lab/blob/2f1a73a/experiments/pg-minor-17-11/tests/pg01-pgcrypto.ts) | [`run-2026-10-10T00-26-34-618Z`](https://github.com/erfianugrah/supabase-lab/blob/40bace1/experiments/pg-minor-17-11/out/2026-10-10/run-2026-10-10T00-26-34-618Z.facts.md), [`run-2026-10-10T00-29-13-701Z`](https://github.com/erfianugrah/supabase-lab/blob/40bace1/experiments/pg-minor-17-11/out/2026-10-10/run-2026-10-10T00-29-13-701Z.facts.md), [`run-2026-10-10T00-31-54-766Z`](https://github.com/erfianugrah/supabase-lab/blob/40bace1/experiments/pg-minor-17-11/out/2026-10-10/run-2026-10-10T00-31-54-766Z.facts.md) |
 | PG02 | pg-minor-17-11 | [`pg02-operator-estimator.ts`](https://github.com/erfianugrah/supabase-lab/blob/2f1a73a/experiments/pg-minor-17-11/tests/pg02-operator-estimator.ts) | [`run-2026-10-10T00-26-34-618Z`](https://github.com/erfianugrah/supabase-lab/blob/40bace1/experiments/pg-minor-17-11/out/2026-10-10/run-2026-10-10T00-26-34-618Z.facts.md), [`run-2026-10-10T00-29-13-701Z`](https://github.com/erfianugrah/supabase-lab/blob/40bace1/experiments/pg-minor-17-11/out/2026-10-10/run-2026-10-10T00-29-13-701Z.facts.md), [`run-2026-10-10T00-31-54-766Z`](https://github.com/erfianugrah/supabase-lab/blob/40bace1/experiments/pg-minor-17-11/out/2026-10-10/run-2026-10-10T00-31-54-766Z.facts.md) |
 | PG03 | pg-minor-17-11 | [`pg03-btree-gist-nan.ts`](https://github.com/erfianugrah/supabase-lab/blob/2f1a73a/experiments/pg-minor-17-11/tests/pg03-btree-gist-nan.ts) | [`run-2026-10-10T00-26-34-618Z`](https://github.com/erfianugrah/supabase-lab/blob/40bace1/experiments/pg-minor-17-11/out/2026-10-10/run-2026-10-10T00-26-34-618Z.facts.md), [`run-2026-10-10T00-29-13-701Z`](https://github.com/erfianugrah/supabase-lab/blob/40bace1/experiments/pg-minor-17-11/out/2026-10-10/run-2026-10-10T00-29-13-701Z.facts.md), [`run-2026-10-10T00-31-54-766Z`](https://github.com/erfianugrah/supabase-lab/blob/40bace1/experiments/pg-minor-17-11/out/2026-10-10/run-2026-10-10T00-31-54-766Z.facts.md) |
