@@ -503,6 +503,13 @@ verifies that links resolve and that some other doc links TO a new doc; it does
 not verify that the new doc links out to the docs it depends on - that check is
 on the author.
 
+A doc's first-commit date does not show whether it is the author's own
+writing. `guides/magic-wan-interop.mdx` is entirely the author's, including
+its MTU and MSS block that reads like tool output: a 2026-09-23 prose pass
+rewrote it on that guess and the edits were reverted. Edit it for content and
+syntax only, and ask the author before a style pass on any doc older than
+2026-07.
+
 ## Verify before done
 
 Run `bun run build` and confirm:
