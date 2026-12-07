@@ -656,17 +656,15 @@ export const pins: Pin[] = [
       "Need to use one of available regions",
       "x-sb-edge-region",
       "server: cloudflare",
-      // Legal wording that three verification passes had to correct. The
-      // carve-out is the difference between what the DPA promises and what
-      // an earlier draft claimed it promised.
-      "as necessary to provide Services requested by Customer",
+      // The DPA sentence on logs, quoted as a plain statement of fact.
       "projects that contain Customer's data",
-      "possession, custody, or control",
-      "Supabase Pte. Ltd",
-      // The region pin's actual scope, and the surfaces outside it.
-      "Postgres database, the Auth service, and Storage objects",
-      // Pasal 20(2) reads and/or, and the committee sits in 20(4).
-      "manage, process and/or store",
+      // The FAQ sentence that replaced "No page states where the log store
+      // is hosted" (2026-12-07). Quoted, not interpreted.
+      "Logs are ingested and stored at EU-based data centers.",
+      // The Seoul re-run and OB09 results (2026-12-07).
+      "x-amz-bucket-region: ap-northeast-2",
+      "3 of 7 counted Seoul runs",
+      "7755 characters",
     ],
     mustNotContain: [
       // Quotation marks around words the security page does not contain.
@@ -677,10 +675,20 @@ export const pins: Pin[] = [
       "Self-hosting is the only full answer",
       // The claim the Supabase for Platforms page contradicts.
       "Smart groups are not accepted by the public project-creation API",
+      // Owner decision 2026-12-07 (lexicanum#158): the page records measured
+      // facts and points to the FAQ and the DPA; legal interpretation is
+      // Legal's, not this page's. The legal frame, the compliance-programme
+      // table and the deployment-model verdicts were removed on that date.
+      "## The legal frame",
+      "## Compliance programs",
+      "## Deployment models against the three layers",
+      "sovereignty",
+      // Stale since the FAQ sentence on logs (Version 1, 2026-10-06).
+      "No page states where the log store is hosted",
     ],
     sections: [
       /^## The per-surface map$/m,
-      /^## What the docs do not answer$/m,
+      /^## Not measured$/m,
       /^## Reading the numbers$/m,
     ],
   },
