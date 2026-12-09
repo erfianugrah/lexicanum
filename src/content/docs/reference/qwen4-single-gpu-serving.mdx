@@ -1,0 +1,87 @@
+---
+title: "Qwen4-35B-A3B on a single 32 GiB GPU: context ceiling, host-RAM embeddings and speculative decoding"
+description: Measured answers for serving Qwen4-35B-A3B under an agentic harness on one RTX 5090 - why a hybrid Gated DeltaNet plus sparse-attention backbone fits a far larger context than a dense model, why the n-gram embedding table lives in host RAM instead of offloading experts, why 1M tokens needs 4-bit value cache and 800k does not, what DFlash2 speculative decoding buys and where its acceptance collapses, and which long-context stability bugs are fixed versus still open
+author: Erfi Anugrah
+category: coding-agents
+group: models
+abbreviations-ok: [A3B]
+---
+
+How a Qwen4-35B-A3B preset (35 billion parameters total, 3 billion active per token) got its shape on a single 32 GiB card: the hybrid backbone and its host-resident embedding table, the context ceiling measured at two cache precisions, and the speculative-decoding and long-context-stability questions settled against the upstream engine rather than assumed. Sibling to [Qwen3.8-27B for agentic work](/reference/qwen38-agentic-tuning/); the proxy that schedules the GPU (graphics processing unit) is described in [Scheduling one GPU between LLM (large language model), image and training work](/reference/llmc-single-gpu-stack/), and the benchmark method in [the bench numbers](/reference/local-model-bench/).
+
+The capacity, retrieval and throughput numbers were measured 2026-12-09 on an RTX 5090 (32 GB (gigabyte)) under WSL2 (Windows Subsystem for Linux 2), NInfer at upstream commit `dc60e8e9`, the single-file `qwen4_35b_a3b.ninfer` artifact (31.86 GiB (gibibyte), the December-7 "1207 MTP" release), 800000-token logical context on one lane, FP8 (8-bit floating-point) KV (key-value) cache, FP32 (32-bit floating-point) linear state, DFlash2 speculation with 7 draft tokens and the full FP8 proposal head, vision disabled, host cache disabled. Every claim below is measured on that box unless marked upstream-reported or community-reported; the upstream bugs are cited to their NInfer issues.
+
+**TL;DR**
+
+- The model is a hybrid: 30 Gated DeltaNet (GDN, a linear-attention recurrent layer) layers plus 10 Qwen Sparse Attention (QSA) layers, with a 10-million-row n-gram per-layer embedding (PLE) table. Only the 10 QSA layers carry per-token KV, so the context pool holds far more tokens than a dense model of the same weight size.
+- The PLE table (~10.7 GiB) auto-resides in host RAM (random-access memory), not video RAM (VRAM). It is ordinary pageable memory, not pinned, so WSL2's ~1 GiB pinned-host limit does not block it. No mixture-of-experts (MoE) expert is offloaded to the CPU (central processing unit).
+- At FP8 KV the device pool holds ~833,613 tokens; at `k8v4` (K stays FP8, V drops to NVFP4 (NVIDIA 4-bit floating-point)) it holds ~1,055,319. **1M tokens is impossible at FP8 on 32 GiB** and fits at `k8v4` only with ~0.6% margin. 800k fits at FP8 with the desktop idle at boot.
+- A retrieval needle buried at ~499k depth in a 712,559-token prompt was returned correctly at both FP8 and `k8v4`. One needle is not a quality bar; 4-bit-value equivalence on reasoning and code at 800k is unproven.
+- DFlash2 decode is fast but its acceptance is bimodal: ~32-37% on prose, ~54% on code, ~92% on structured output (upstream). The FP8-versus-`k8v4` decode difference is within run-to-run noise, not a real speed gap.
+- Prefill at 712k ran ~21-24k tok/s (tokens per second), host-PLE-bound (the engine reports the host lookup at 68-86% of the step), below upstream's ~35k on a clean bare-metal card.
+
+## Why the context fits: a hybrid backbone
+
+A dense transformer stores a KV pair for every token in every attention layer, so the context pool scales with layer count times context length. Qwen4-35B-A3B replaces 30 of its 40 layers with GDN linear attention, whose state is a fixed-size recurrent matrix per request rather than a per-token history. Only the 10 QSA layers keep a per-token KV, and QSA compresses its indexer keys 4x. The result is a per-token KV cost of roughly 11 KiB (kibibyte) at FP8, against the ~45 KiB a dense 27B model costs at the same precision.
+
+The MoE experts are NVFP4 with FP8 projections and output head. The n-gram PLE table is NF4 (4-bit normal float) and paged; at 10.7 GiB it does not fit alongside the weights on a 32 GiB card, so the engine places it in host RAM and looks rows up over the bus. That lookup is the prefill bottleneck (below), but it keeps every routed expert resident on the GPU - there is no expert CPU offload, which is what makes decode fast.
+
+Resident device weights measured 20.0 GiB with DFlash2 and vision disabled (19.56 GiB without speculation). The remaining ~8.7 GiB of the card becomes the shared KV/state context pool, sized automatically from whatever VRAM is free at boot.
+
+## The context ceiling, measured
+
+The engine reports its real pool at startup. On this box, idle desktop, one lane:
+
+| KV precision | device pool | KV token ceiling | 800k request | 1M request |
+|---|---|---|---|---|
+| FP8 (K and V 8-bit) | 8.67 GiB | ~833,613 | fits, ~33k margin | impossible |
+| `k8v4` (K FP8, V NVFP4) | 8.67 GiB | ~1,055,319 | fits, ~255k margin | fits, ~6.7k margin |
+
+`k8v4` is not half of FP8: the key stays 8-bit and only the value drops to 4-bit, so it is ~75% of the bytes, ~1.27x the tokens. 1M tokens at FP8 would need ~11 GiB of pool plus 20 GiB of weights, over the 32 GiB card; even dropping DFlash2 for plain multi-token prediction (MTP) only buys back ~0.5 GiB (~883k tokens). 1M therefore requires `k8v4`, and even then the margin over 1,048,576 is ~0.6%.
+
+The FP8 800k margin is fragile in a specific way: the pool is sized from free VRAM at boot, so a desktop application holding 1-3 GiB when the engine starts shrinks the pool below 800k. `k8v4` at 800k survives that; FP8 at 800k needs an idle desktop at boot. This is the same boot-time-VRAM hazard the [proxy stack](/reference/llmc-single-gpu-stack/) gates against, not a steady-state leak.
+
+## Quality: one deep needle
+
+A benign retrieval needle ("the capital of Ruritania is Zebrawood") was buried at ~70% depth in filler prose and queried at two lengths. At 142,559 tokens and at 712,559 tokens, both FP8 and `k8v4` returned the correct city. So 4-bit value cache did not break that retrieval task at near-800k.
+
+This is a single needle, not a quality bar. Whether `k8v4`'s 4-bit value degrades reasoning, code or multi-hop retrieval at 800k is unproven; no public `k8v4`-at-800k quality measurement exists. The honest position is that FP8 is the no-compromise precision and `k8v4` is a capacity trade whose quality cost has not been measured across tasks.
+
+## Speculative decoding: DFlash2
+
+DFlash2 is a 5-layer causal sliding-window draft model integrated in the artifact. Upstream measures it 1.62x-3.66x faster than MTP0 (MTP with zero draft tokens, i.e. no speculation) on single-request needle decode (1.68x at 8K, 3.66x at 64K, 2.30x at 128K, 1.62x at 256K), with prefill within ~1% of MTP0. On this box a 512-token prose generation decoded at 396-471 tok/s at FP8 and 433 tok/s at `k8v4`, with DFlash2 acceptance swinging 32-37% on the same prompt across runs.
+
+Two cautions carry over from the [Qwen3.8 work](/reference/qwen38-agentic-tuning/). First, acceptance is bimodal - verbatim needle extraction accepts 71-100% of drafts while prose explanation accepts 28-46% - so a sampled speed comparison between configurations is dominated by acceptance noise; confirm any speed delta with greedy locked runs, not samples. Second, DFlash2 on the earlier Qwen3.8 artifact showed output divergence under churn; the Qwen4 artifact is newer and its repetition behaviour on long agent sessions is a watch item (below), not a settled pass.
+
+## Prefill is host-bound
+
+At 712k tokens, prefill ran ~24.0k tok/s at FP8 and ~21.6k at `k8v4`, time-to-first-token (TTFT) ~29-30 s. The engine's throughput log attributes 68-86% of the prefill step to the host PLE lookup. Upstream's clean bare-metal card reports ~35k tok/s; the gap here is consistent with WSL2 host-memory bandwidth and the newer artifact. A larger prefill chunk (the upstream single-pass 8192-token slice for this hidden size) is an untested optimization. Prefix reuse works: a repeat of the 712k prompt prefilled in ~1.8 s against ~30 s cold, reusing up to the last 8192-token checkpoint boundary.
+
+## Long-context stability: fixed versus open
+
+Verified against the upstream issue tracker:
+
+- The quadratic reclaim stall after a >650k prompt, which left every later request waiting 7-10 s in queue until restart[^ninfer-468], is **closed**; its fix is in the engine pin used here.
+- The MTP weight refresh[^ninfer-474] is the artifact measured here (the December-7 release), so it is already incorporated.
+- DFlash2 generations intermittently falling into an endless repetition loop on agent traffic[^ninfer-475] is **open**, reported on the pre-refresh artifact at 750k FP8. The newer artifact is untested for it; if repetition appears, MTP with 3 drafts is the fallback.
+- An MTP coordinator stall in reclaim when the device pool is near full[^ninfer-476] is **open**, but reported at concurrency 8-10 with an 8-12 GiB host cache - a different regime from a single-lane controller with host cache disabled. "Pool near full" is the part relevant to 800k.
+
+## Which config for which workload
+
+| Workload | KV | context | Why |
+|---|---|---|---|
+| Agentic controller, no quality compromise | FP8 | 800k | full precision, fits with an idle desktop at boot |
+| Long context that must survive desktop VRAM | `k8v4` | 800k | ~255k margin, but 4-bit value (quality unproven across tasks) |
+| Maximum context | `k8v4` | 1M | only at 4-bit value, ~0.6% margin, fragile |
+| 1M at full FP8 precision | - | - | impossible on 32 GiB |
+
+## Related docs
+
+- [Qwen3.8-27B for agentic work](/reference/qwen38-agentic-tuning/) - the sibling model, the DFlash2/MTP churn history and the reasoning-effort question.
+- [Scheduling one GPU between LLM, image and training work](/reference/llmc-single-gpu-stack/) - the proxy, locks and boot-time VRAM gate.
+- [The bench numbers](/reference/local-model-bench/) - the measurement method.
+
+[^ninfer-468]: Neroued, "NInfer issue #468: after one ~650K-token prompt every later request waits 7-10 s in queue," GitHub. https://github.com/Neroued/ninfer/issues/468
+[^ninfer-474]: Neroued, "NInfer issue #474: Qwen4-35B-A3B's MTP weight is updated, please redownload the artifact," GitHub. https://github.com/Neroued/ninfer/issues/474
+[^ninfer-475]: Neroued, "NInfer issue #475: DFlash2 generations intermittently fall into an endless repetition loop," GitHub. https://github.com/Neroued/ninfer/issues/475
+[^ninfer-476]: Neroued, "NInfer issue #476: MTP coordinator thread stalls in reclaim when the device context pool is near full," GitHub. https://github.com/Neroued/ninfer/issues/476
