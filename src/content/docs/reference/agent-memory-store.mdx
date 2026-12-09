@@ -30,9 +30,10 @@ at 2,767,660 messages (`pgvector/pgvector:0.8.7-pg19`, 1.5 GB
 - Session logs are append-only files, so ingest keeps a byte-offset or
   line-count checkpoint per file and reads only what was appended, instead of
   re-reading a 30MB log every five minutes to find four new lines.
-- One Postgres does both retrieval modes. Full-text search answers "where did I
-  write this exact string", vector search answers "where did I discuss this
-  idea", and the two fail in different ways.
+- One Postgres does both raw retrieval modes, and a prose projection adds a
+  hybrid arm for conceptual history queries. Full-text search answers "where
+  did I write this exact string", vector search answers "where did I discuss
+  this idea", and hybrid search fuses their rankings.
 - Filtering a vector search needs its own design. The index applies the filter
   after it collects candidates, so a selective filter returns short, and the
   workaround for that scans the table when the filter is broad: 9,625 ms
@@ -186,6 +187,65 @@ has the measurements.
 Vector search needs the query embedded with the same model as the corpus, so it
 belongs behind a small service rather than in each client. That service also
 hosts the embedding model, so no consumer has to load it.
+
+## Prose-first hybrid retrieval (2026-12-09)
+
+Whole-message embeddings mix the answer with tool renders, thinking and short
+query echoes. Migration 074 adds a versioned prose projection beside the raw
+evidence: `search_content` holds the trimmed user/assistant prose prefix before
+line-oriented thinking or tool markers, with `search_embedding`,
+`projection_version` and `projected_at` beside it. Tool-result,
+command-output, empty and tool-only rows stay out of this lane. Detailed
+compaction summaries remain available as `kind=compaction` evidence.
+`messages.content`, `messages.fts` and the raw vector stay unchanged.
+
+Projection batches are resumable. Pure prose copies its raw vector, including
+when that vector arrives later; mixed prose gets a separate embedding pass.
+Raw-content and projection-timestamp checks stop a stale inference from
+overwriting invalidated work. Statistics and metrics expose planner-estimated
+projection coverage without scanning the side table. The rollout has not
+established that those counters reached steady state.
+
+| Explicit mode | Purpose |
+|---|---|
+| `projection=raw&hybrid=false` | Initial default: existing raw dense retrieval and the rollback path |
+| `projection=prose&hybrid=true` | Shadow arm for conceptual and history queries over the prose projection |
+| `projection=raw&hybrid=true` | Raw hybrid retrieval for exact identifiers and tool evidence |
+
+Hybrid mode takes bounded sets of 60 full-text and 60 vector candidates and
+combines their ranks with reciprocal rank fusion (RRF), the composition
+pgvector documents for hybrid search.[^pgvector-hybrid] The implementation
+uses `sum(1/(60+rank))`, following the official example and original RRF
+formula; 60 is a starting value, not a locally tuned
+optimum.[^pgvector-rrf][^rrf]
+
+The independent full-text and vector lanes run in parallel. A third
+OR-broadened lexical lane runs only when the exact AND lane underfills or the
+query already contains `OR`, and contributes at 0.75 weight. It draws from a
+selective pool of the newest 8,000 rows. The first direct OR predicate scanned
+about 740,000 rows sequentially and exceeded 60 s, so it was reverted; the
+bounded replacement avoids repeating that broad predicate in the candidate
+join. That 60 s figure covers the rejected query plan; live end-to-end p95
+latency remains unmeasured.
+
+`exclude_session` and `as_of` filter both candidate queries before their
+limits; `source`, `loop` and `min_similarity` are also supported. Server-side
+self exclusion before truncation keeps a large cluster of closer self rows
+from starving an older answer.
+
+After fusion, deterministic ranking demotes short query echoes without a role
+prior. Exact normalized-text matches within one project form one evidence
+group while retaining each alternate occurrence's `session_key`, ordinal and
+role plus a count. A configurable cap allows five results per session by
+default; `session_cap=0` disables it. Each fused hit returns similarity, RRF
+score, retrieval kind and occurrence metadata.
+
+Raw dense remains the default while prose hybrid is an explicit shadow arm.
+The switch waits for the frozen live benchmark; full-corpus backfill
+completion and retrieval-quality acceptance are not claimed here. Raw hybrid
+keeps lexical tool evidence available, and raw dense preserves the rollback
+path. Semantic searches over memories and ledger entries keep their previous
+dense-only behaviour.
 
 ## Filtering a vector search
 
@@ -765,15 +825,20 @@ Two mechanisms compound:
   message containing all seven stems. A pricing page quote has three of them;
   the synthesis paragraph has all seven. The query selects for its own echo.
 
-The fix is client-side. The calling tool knows its own session
-key (`source:hostname:uuid`), so results drop rows from that session; when the
-exact query then matches nothing, it retries the same query at a deeper limit,
-then retries OR-broadened. The result text states which strategy fired, because
-"here are some rows" and "here are rows I had to loosen the query to find" are
-different answers. Interfaces that cannot know their own identity cannot drop
-their own rows: the MCP endpoint and the tool server for another client still
-retry a dead query `OR`-broadened and flag those rows, while raw curl and the
-web UI (user interface) do neither and need short queries instead.
+For the older message-search tools, the fix is client-side. The calling tool
+knows its own session key (`source:hostname:uuid`), so results drop rows from
+that session; when the exact query then matches nothing, it retries the same
+query at a deeper limit, then retries OR-broadened. The result text states
+which strategy fired, because "here are some rows" and "here are rows I had to
+loosen the query to find" are different answers. Interfaces that cannot know
+their own identity cannot drop their own rows: the MCP endpoint and the tool
+server for another client still retry a dead query `OR`-broadened and flag
+those rows, while raw curl and the web UI (user interface) do neither and need
+short queries instead.
+
+The semantic endpoint also accepts `exclude_session` on the server. Applying
+that filter before candidate truncation prevents a large cluster of nearer
+self rows from consuming the candidate set and starving an older answer.
 
 "The search only returns the current session's messages" looks exactly like an
 ingest gap and, in the one incident investigated, was query shape instead.
@@ -885,7 +950,9 @@ The same decision as a list:
 | Client backends wrote 42% of relation buffers; background writer at its page limit 673,804 times | `pg_stat_io` and `pg_stat_bgwriter` over 12 days, before the settings change | Measured |
 | New background writer and WAL settings lower the client share | Statistics reset 2026-12-02; not re-read yet | Not tested |
 | `REPACK (CONCURRENTLY)` as the online alternative | Postgres 19 documentation only | Not tested |
-| Vector search quality vs FTS | No side-by-side relevance evaluation was run | Not tested |
+| Prose projection, server-side self exclusion and occurrence-preserving hybrid ranking | Migrations 074-076, unit tests, HTTP end-to-end coverage and Docker migration tests read 2026-12-09, including more than 100 excluded self rows and raw-column preservation | Implemented and tested |
+| Direct OR lexical predicate exceeded 60 s | A roughly 740,000-row sequential plan observed during implementation; reverted and replaced by bounded newest-8,000 OR candidates | Failure measured; replacement tested |
+| Full-corpus prose backfill, retrieval quality and p95 latency | Raw dense remains the default and prose hybrid remains the explicit shadow arm pending the frozen live benchmark | Not tested at corpus scale |
 | Claude Code's search tool takes `kind`, `role` and `project`; the curated store loads at session start in both harnesses | the dotfiles repo's port ledger rows for the store and memory tools, and its `AGENTS.md`, read 2026-12-07; no live session run for this page | Read from source docs |
 
 ## Related docs
@@ -900,6 +967,9 @@ The same decision as a list:
 [^pgrst-upsert]: PostgREST, "Tables and Views," PostgREST Documentation. https://docs.postgrest.org/en/latest/references/api/tables_views.html
 [^pgrst-errors]: PostgREST, "Errors," PostgREST Documentation. https://docs.postgrest.org/en/latest/references/errors.html
 [^pgvector]: pgvector contributors, "pgvector," GitHub. https://github.com/pgvector/pgvector
+[^pgvector-hybrid]: pgvector contributors, "Hybrid search," pgvector README. https://github.com/pgvector/pgvector/blob/HEAD/README.md#hybrid-search
+[^pgvector-rrf]: pgvector contributors, "Reciprocal rank fusion example," pgvector-python. https://github.com/pgvector/pgvector-python/blob/master/examples/hybrid_search/rrf.py
+[^rrf]: Cormack, Clarke and Buettcher, "Reciprocal Rank Fusion," SIGIR 2009. https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf
 [^pg-fts]: PostgreSQL, "Controlling text search," PostgreSQL Documentation. https://www.postgresql.org/docs/current/textsearch-controls.html
 [^fastembed]: Qdrant, "FastEmbed," FastEmbed Documentation. https://qdrant.github.io/fastembed/
 [^pg-select]: PostgreSQL, "SELECT," PostgreSQL Documentation. https://www.postgresql.org/docs/current/sql-select.html
