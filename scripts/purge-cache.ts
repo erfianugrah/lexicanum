@@ -8,52 +8,79 @@
  * two of a deploy, but some hold yesterday's HTML far longer (observed:
  * 24+ minutes on 2026-08-17, when a reviewer read pre-deploy pages on
  * bare URLs while cache-busted URLs already served the new build).
- * Purging the zone right after deploy makes every PoP re-fetch.
- *
- * Auth: CLOUDFLARE_API_TOKEN (Bearer) or CLOUDFLARE_API_KEY +
- * CLOUDFLARE_EMAIL (legacy global key). One of the two must be set.
+ * Cloudflare's acceptance of a purge does not verify that the new content
+ * is served at the edge.
  */
 
 const ZONE_NAME = "erfi.dev";
+const API_BASE = "https://api.cloudflare.com/client/v4";
 
-const token = process.env.CLOUDFLARE_API_TOKEN;
-const key = process.env.CLOUDFLARE_API_KEY;
-const email = process.env.CLOUDFLARE_EMAIL;
+type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
-const headers: Record<string, string> = token
-  ? { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }
-  : key && email
-    ? { "X-Auth-Key": key, "X-Auth-Email": email, "Content-Type": "application/json" }
-    : {};
+class PurgeError extends Error {}
 
-if (Object.keys(headers).length === 0) {
-  console.warn(
-    "purge-cache: no CF credentials (CLOUDFLARE_API_TOKEN or CLOUDFLARE_API_KEY+CLOUDFLARE_EMAIL) - skipping purge",
-  );
-  process.exit(0); // never fail a deploy over a purge
+export async function runPurge(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  request: Fetch = fetch,
+  output: Pick<Console, "log" | "error"> = console,
+): Promise<number> {
+  const hostOnly = args.length === 1 && args[0] === "--host";
+  const scope = hostOnly ? "host" : "zone";
+  const token = env.CLOUDFLARE_API_TOKEN?.trim();
+  const key = env.CLOUDFLARE_API_KEY?.trim();
+  const email = env.CLOUDFLARE_EMAIL?.trim();
+  const headers = new Headers({ "Content-Type": "application/json" });
+
+  async function api(operation: string, path: string, init?: RequestInit): Promise<unknown> {
+    let res: Response;
+    try {
+      res = await request(`${API_BASE}${path}`, { ...init, headers, redirect: "error" });
+    } catch {
+      throw new PurgeError(`${operation}: request failed`);
+    }
+    if (!res.ok) throw new PurgeError(`${operation}: HTTP ${res.status}`);
+
+    let body: { success?: unknown; result?: unknown } | null;
+    try {
+      body = await res.json() as typeof body;
+    } catch {
+      throw new PurgeError(`${operation}: invalid JSON`);
+    }
+    if (body?.success !== true) throw new PurgeError(`${operation}: Cloudflare rejected the request`);
+    return body.result;
+  }
+
+  try {
+    if (args.length !== 0 && !hostOnly) throw new PurgeError("usage: bun scripts/purge-cache.ts [--host]");
+    if (token) {
+      headers.set("Authorization", `Bearer ${token}`);
+    } else if (!hostOnly && key && email) {
+      headers.set("X-Auth-Key", key);
+      headers.set("X-Auth-Email", email);
+    } else {
+      throw new PurgeError(`${scope} cache purge: missing Cloudflare credentials`);
+    }
+
+    let zoneId: unknown = env.CLOUDFLARE_ZONE_ID;
+    if (!hostOnly) {
+      const zones = await api("zone lookup", `/zones?name=${ZONE_NAME}`);
+      zoneId = Array.isArray(zones) ? zones[0]?.id : undefined;
+    }
+    if (typeof zoneId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(zoneId)) {
+      throw new PurgeError(hostOnly ? "host cache purge: missing or invalid zone ID" : "zone lookup: no valid zone ID returned");
+    }
+
+    await api(`${scope} cache purge`, `/zones/${zoneId}/purge_cache`, {
+      method: "POST",
+      body: JSON.stringify(hostOnly ? { hosts: [ZONE_NAME] } : { purge_everything: true }),
+    });
+    output.log(`purge-cache: Cloudflare accepted the ${scope} cache purge; verify published content at the edge`);
+    return 0;
+  } catch (error) {
+    output.error(`purge-cache: ${error instanceof PurgeError ? error.message : `${scope} cache purge: unexpected failure`}`);
+    return 1;
+  }
 }
 
-const api = async (path: string, init?: RequestInit) => {
-  const res = await fetch(`https://api.cloudflare.com/client/v4${path}`, { ...init, headers });
-  const body = (await res.json()) as { success: boolean; errors: { message: string }[]; result: any };
-  if (!body.success) throw new Error(`CF API ${path}: ${body.errors.map((e) => e.message).join(", ")}`);
-  return body.result;
-};
-
-try {
-  const zones = (await api(`/zones?name=${ZONE_NAME}`)) as { id: string }[];
-  const zoneId = zones[0]?.id;
-  if (!zoneId) throw new Error(`zone ${ZONE_NAME} not visible to these credentials`);
-
-  await api(`/zones/${zoneId}/purge_cache`, {
-    method: "POST",
-    body: JSON.stringify({ purge_everything: true }),
-  });
-  console.log(`purge-cache: purged zone ${ZONE_NAME} (${zoneId})`);
-} catch (e) {
-  // A failed purge (e.g. the deploy token lacks Zone:Cache Purge) must not
-  // fail the deploy - the site is already live; the cache ages out on its own.
-  console.warn(`purge-cache: ${e instanceof Error ? e.message : e} - continuing without purge`);
-}
-
-export {};
+if (import.meta.main) process.exitCode = await runPurge(process.argv.slice(2), process.env);
