@@ -554,14 +554,14 @@ schedule or by opt-in. Check the output for:
   typecheck sat outside the gate and five errors accumulated unnoticed.
   `src/types/hpcc-wasm-graphviz.d.ts` stands in for types the `@hpcc-js/wasm`
   package references but does not install.
-- The built-page checks pass. `tests/docs.test.ts` checks for an output file
-  for each non-draft doc and each declared alias. The aggregate check excludes the
-  homepage and pages with a meta refresh, but compares the result with the
-  source doc count including drafts. A draft is skipped by the per-page
-  check yet can still fail the equality because it does not build. The count
-  used to be maintained by hand: it read "37 docs plus two redirect stubs"
-  when the corpus was 36 docs and three stubs, and only summed correctly by
-  accident.
+- The built-page checks pass. `tests/docs.test.ts` requires a page for each
+  non-draft doc, rejects pages at draft paths, and checks each declared alias
+  for a redirect stub to its configured target. An alias can occupy a draft
+  path. The aggregate check excludes the homepage and matching alias stubs
+  and compares the remaining `index.html` files with the non-draft source count.
+  The count used to be maintained by hand: it read "37 docs plus two redirect
+  stubs" when the corpus was 36 docs and three stubs, and only summed correctly
+  by accident.
 - Both `bun test` passes are green. The old verification scripts were absorbed
   into `tests/` or found to be vacuous. `scripts/` includes `new-doc.ts`, the
   scaffolder; `rentry-export.ts`, which turns a doc into rentry.co markdown for
