@@ -113,6 +113,43 @@ test("a redirect at a published route leaves the published doc missing", () => {
   });
 });
 
+test("a doc whose source name emits a lower-case slug is found at its built route", () => {
+  const spaced = [
+    parseMdx("guides/published.mdx", "---\ntitle: Published\n---\nPublished text."),
+    parseMdx("reference/Upper Case.mdx", "---\ntitle: Upper\n---\nUpper text."),
+  ];
+  writePage("guides/published/index.html");
+  writePage("reference/upper-case/index.html");
+
+  expect(inspectBuiltDocs(spaced, dist, redirects)).toMatchObject({
+    expected: 2,
+    actual: 2,
+    missing: [],
+    publishedDrafts: [],
+    missingAliases: [],
+  });
+});
+
+test("treats a percent-encoded redirect destination as URL-equivalent to the declared target", () => {
+  const unicode = [
+    parseMdx("guides/published.mdx", "---\ntitle: Published\n---\nPublished text."),
+    parseMdx("reference/café.mdx", "---\ntitle: Cafe\n---\nCafe text."),
+  ];
+  writePage("guides/published/index.html");
+  writePage("reference/café/index.html");
+  // A built redirect page may percent-encode the Unicode target.
+  writePage("reference/old/index.html", redirectHtml("/reference/old/", "/reference/caf%C3%A9"));
+
+  expect(inspectBuiltDocs(unicode, dist, { ...redirects, "/reference/old/": "/reference/café" }))
+    .toMatchObject({
+      expected: 2,
+      actual: 2,
+      missing: [],
+      publishedDrafts: [],
+      missingAliases: [],
+    });
+});
+
 test("only declared redirects to the expected target are exempt from the count", () => {
   writePage("guides/published/index.html");
   writePage("reference/old/index.html", redirectHtml("/reference/old/", "/guides/other"));

@@ -195,7 +195,7 @@ function entry(d) {
 }
 
 // Compare static directory routes after folding slashes, dot segments and Unicode.
-function routeIdentity(pathname) {
+export function routeIdentity(pathname) {
   return posix.normalize(`/${pathname}`).replace(/\/$/, "").normalize() || "/";
 }
 
