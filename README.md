@@ -36,10 +36,11 @@ convention, house style). Read it before adding or editing docs.
 
 ## Navigation is frontmatter-driven
 
-Adding a doc means running `bun run new` (prompts for type/category/title and
-scaffolds the file with correct frontmatter and the section skeleton) or
-writing the doc by hand - the sidebar, redirects, and homepage cards are all
-derived from frontmatter:
+Run `bun run new` to start a draft, or write the file by hand. The scaffold
+prompts for the document type, category, title and description. Check that
+its frontmatter parses, especially if the description contains a colon, and
+follow `AGENTS.md` for the full section layout. The sidebar, redirects and
+homepage cards derive from frontmatter:
 
 ```yaml
 ---
@@ -55,17 +56,18 @@ aliases:                  # optional: old published URLs, emitted as redirects
 ---
 ```
 
-- A missing or unknown `category`/`group` fails the build (schema enum +
-  generator), so no doc falls out of the nav silently.
+- Published docs need a known `category`. A `group` is required only for a
+  category that defines groups, and it must belong to that category.
 - Sidebar entries carry a Guide/Reference badge stamped from the folder, so
   doc type is visible in the nav.
-- Renaming or moving a doc = rename the file + add its old URL to `aliases`.
-  A colliding alias fails the build.
+- To move a doc, rename the file, update internal links to the new path and
+  add the old published URL to `aliases`. Use distinct routes for aliases;
+  paths that differ only by a trailing slash can resolve to the same route.
 - Adding a *category* is a deliberate edit to `TAXONOMY` in
   `src/lib/taxonomy.mjs`; the schema enums derive from it.
-- Dev note: sidebar/redirects are computed at server start; a watcher
-  restarts the dev server automatically when a doc's frontmatter changes
-  (prose edits keep hot reload).
+- The sidebar and redirects are computed at server start. A watcher requests
+  a Vite restart on frontmatter edits; if navigation remains stale, stop and
+  restart `bun dev`.
 
 ## Commands
 
@@ -77,7 +79,7 @@ aliases:                  # optional: old published URLs, emitted as redirects
 | `bun run build`          | Test the corpus, build to `./dist/`, re-test the built output |
 | `bun test`               | Run the doc checks without building             |
 | `bun run verify:docs:links` | Opt-in external-link reachability check      |
-| `bun run deploy`         | Deploy via Wrangler, then purge the zone cache                |
+| `bun run deploy`         | Deploy via Wrangler, then attempt a zone cache purge when credentials are present |
 
 ## Resources
 
