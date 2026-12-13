@@ -17,7 +17,7 @@ convention, house style). Read it before adding or editing docs.
 ├── public/                  # Static assets copied into the build
 ├── scripts/
 │   ├── new-doc.ts           # `bun run new` doc scaffolder
-│   ├── purge-cache.ts       # post-deploy Cloudflare zone cache purge
+│   ├── purge-cache.ts       # post-deploy Cloudflare host or zone cache purge
 │   ├── tell-review.ts, tell-fix.ts       # prose-tells gate and its rewriter (AGENTS.md)
 │   ├── abbrev-glossary.ts, abbrev-fix.ts # first-use abbreviation glossary + fixer
 │   └── rentry-export.ts, ...            # export and one-off helpers
@@ -41,10 +41,11 @@ convention, house style). Read it before adding or editing docs.
 
 ## Navigation is frontmatter-driven
 
-Run `bun run new` to start a draft, or write the file by hand. The scaffold
-prompts for the document type, category, title and description. Check that
-its frontmatter parses, especially if the description contains a colon, and
-follow `AGENTS.md` for the full section layout. The sidebar, redirects and
+Run `bun run new` to scaffold a doc, or write the file by hand. The scaffold
+prompts for the document type, category, group where required, title, slug and
+description. The title and description are quoted YAML strings. The scaffold
+is eligible for publication by default; add `draft: true` to keep it unpublished.
+Follow `AGENTS.md` for the full section layout. The sidebar, redirects and
 homepage cards derive from frontmatter:
 
 ```yaml
@@ -52,7 +53,7 @@ homepage cards derive from frontmatter:
 title: ...
 description: ...
 author: Erfi Anugrah
-category: supabase        # required; one of TAXONOMY in src/lib/taxonomy.mjs
+category: supabase        # required for published docs; from TAXONOMY
 group: tenancy            # required when the category has groups
 featured: true            # optional: show on the homepage card grid
 blurb: "..."              # optional: card text (defaults to description)
@@ -62,12 +63,16 @@ aliases:                  # optional: old published URLs, emitted as redirects
 ```
 
 - Published docs need a known `category`. A `group` is required only for a
-  category that defines groups, and it must belong to that category.
+  category that defines groups, and it must belong to that category. Drafts
+  do not need a category and their aliases are ignored.
 - Sidebar entries carry a Guide/Reference badge stamped from the folder, so
   doc type is visible in the nav.
-- To move a doc, rename the file, update internal links to the new path and
-  add the old published URL to `aliases`. Use distinct routes for aliases;
-  paths that differ only by a trailing slash can resolve to the same route.
+- To move a doc, rename the file, update internal links to the new route and
+  add its old published path to `aliases`. Aliases are literal root-relative
+  paths and redirect to the published doc's canonical route, including custom
+  `slug:` destinations. An alias cannot share a canonical route with the
+  homepage, a published doc or another alias. See `AGENTS.md` for the path
+  and normalisation rules.
 - Adding a *category* is a deliberate edit to `TAXONOMY` in
   `src/lib/taxonomy.mjs`; the schema enums derive from it.
 - The sidebar and redirects are computed at server start. A watcher requests
@@ -96,6 +101,16 @@ Either purge failure fails the purge job without changing the publication result
 
 For a local deploy, `bun run deploy` runs the zone purge after Wrangler publishes
 and exits nonzero if the purge fails or credentials are missing.
+
+Purge script modes and environment variables:
+
+- `bun scripts/purge-cache.ts --host` purges the `erfi.dev` hostname. It requires
+  an explicit `CLOUDFLARE_ZONE_ID` and `CLOUDFLARE_API_TOKEN` (bearer token).
+- `bun scripts/purge-cache.ts` purges the entire zone. It looks up the zone by
+  name (`erfi.dev`) and ignores `CLOUDFLARE_ZONE_ID`. It uses
+  `CLOUDFLARE_API_TOKEN` when set and nonblank; otherwise it requires both
+  `CLOUDFLARE_API_KEY` and `CLOUDFLARE_EMAIL`. A rejected token request fails
+  without retrying with the key and email.
 
 The script reports acceptance only after a successful HTTP (Hypertext Transfer
 Protocol) status and a Cloudflare response with `success: true` and no errors.
