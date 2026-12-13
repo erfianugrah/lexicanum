@@ -3,21 +3,24 @@
 Astro + Starlight docs site (MDX). This file is the authoring system: doc types,
 skeletons, the citation convention, and house style. Follow it for every new doc
 and every edit. Build with `bun run build`; dev with `bun dev` (localhost:4321).
-Deploy with `bun run deploy` - it is `wrangler deploy` PLUS a zone cache purge
-(`scripts/purge-cache.ts`): the Workers assets platform serves HTML from a
-per-PoP cache (`cf-cache-status: HIT` even on `max-age=0, must-revalidate`
-HTML), and without the purge some PoPs serve the previous deploy for tens of
-minutes (observed 2026-08-17). The purge needs CLOUDFLARE_API_TOKEN, or
-CLOUDFLARE_API_KEY + CLOUDFLARE_EMAIL, in env; it warns and skips without them.
+The manual deploy command, `bun run deploy`, runs `wrangler deploy` followed
+by a best-effort zone cache purge (`scripts/purge-cache.ts`). The Workers
+assets platform serves HTML from a per-PoP cache (`cf-cache-status: HIT` even
+on `max-age=0, must-revalidate` HTML), and without the purge some PoPs serve the
+previous deploy for tens of minutes (observed 2026-08-17). The script uses
+`CLOUDFLARE_API_TOKEN` or `CLOUDFLARE_API_KEY` + `CLOUDFLARE_EMAIL`; it warns
+and exits successfully if credentials are missing or the purge fails.
 
-PUSHING TO MAIN ALSO DEPLOYS: `.forgejo/workflows/deploy.yml` (Forgejo Actions) runs on every
-push to main - the house and prose-tells gates, the build + test gate, then
-`wrangler-action` deploy, a zone purge step (`scripts/purge-cache.ts`) and a
-separate host-scoped `purge-cloudflare-cache` job (both `if: refs/heads/main`
-or manual dispatch). A docs commit is live within ~2 min
-of `git push`; there is no separate release step. `bun run deploy` is the
-manual path for when CI is bypassed or broken, not the normal one. PRs get
-the gates only, no deploy.
+Pushing to main starts `.forgejo/workflows/deploy.yml` (Forgejo Actions).
+The house and prose-tells gates and the build + test gate must pass before
+`wrangler-action` deploys. On main or manual dispatch, the deploy step is
+followed by the same zone purge script, then a separate
+`purge-cloudflare-cache` job requests a purge for `erfi.dev` after
+`build-and-deploy` succeeds. The host purge command checks neither HTTP
+errors nor the API response's success field. A green workflow alone does not
+confirm either purge; check the published content. There is no separate
+release step. Use the manual command when CI is bypassed or broken. PRs get
+the gates only.
 
 ## Pipeline facts (load-bearing)
 
@@ -29,17 +32,19 @@ the gates only, no deploy.
   the override once `@beoe/sqlitecache` depends on 13 itself.
 - `gfm: true` in `astro.config.mjs` -> GFM footnotes render. The citation system
   is built on them.
-- `remark-math` + `rehype-katex` are ON. A literal `$` in **prose** is parsed as math.
-  ALWAYS escape it as `\$` (e.g. `~\$10/mo`). An unescaped pair silently renders
-  garbled math. Three places are exempt and must NOT be escaped (verified against
-  built output 2026-08-03): YAML frontmatter, which is not math-processed and where a
-  `\$` would emit a literal backslash into `og:description`; fenced code, including
-  fences indented inside list items; and inline `` `code` `` spans. `mathRiskLines()`
-  in `tests/lib/mdx.ts` models exactly this. A doc that uses math deliberately opts
-  out with `{/* prose-dollar: math-intentional */}` on its own line -
-  `guides/magic-wan-interop` does, for MTU/MSS arithmetic. The marker name is
-  historical: it outlived the `prose-dollar.sh` that read it, and renaming it across
-  the corpus would be churn for nothing.
+- `remark-math` + `rehype-katex` are ON. An unmatched `$` in prose stays
+  literal, but a pair of unescaped dollars can turn the text between them
+  into a formula. Always escape literal prose dollars as `\$` (e.g. `~\$10/mo`),
+  including single dollars: `mathRiskLines()` in `tests/lib/mdx.ts` flags each
+  prose line with any unescaped dollar. Three places are exempt and must not
+  be escaped (verified against built output 2026-08-03): YAML frontmatter,
+  where `\$` would emit a literal backslash into `og:description`; fenced code,
+  including fences indented inside list items; and inline `` `code` `` spans.
+  A doc that uses math deliberately opts out of the check with
+  `{/* prose-dollar: math-intentional */}` on its own line, as in
+  `guides/magic-wan-interop` for MTU/MSS arithmetic. The test looks for the
+  marker in raw document text; it does not require comment syntax or a line
+  boundary. The marker name outlived the `prose-dollar.sh` that read it.
 - The social card (`og:image`, `dist/thumbnail.jpg`) is rendered at build time
   by `src/lib/og-card.mjs` (satori + sharp), called from the `ogCard`
   integration in `astro.config.mjs` on `astro:build:done`; doc counts on it
@@ -81,12 +86,14 @@ the gates only, no deploy.
   the site in the Playwright image (`mcr.microsoft.com/playwright`, its
   Chromium as `HOUSE_CHROME`; act-22.04 has no Chromium and its libraries
   come only from apt) and runs `scripts/ci/house-rendered.sh dist`:
-  serves dist on 127.0.0.1:23161, optical/live on the `.house.json`
-  pages, type and layout on every sitemap page in 4 parallel shards (about
-  1.8 min on the dev box; layout alone was 48 s), and fails on
-  any SKIP as well as FAIL (house exits 0 on an unreachable URL). Same
-  script locally after `bun run build`: about 50 s on the dev box
-  (2026-11-10), against 205 s for one unsharded `house check --sitemap`.
+  serves dist on 127.0.0.1:23161, runs `optical-light`, `optical-dark` and
+  `live` on the `.house.json` pages, and runs `type` and `layout` on every
+  sitemap page in 4 parallel shards (about 1.8 min on the dev box; layout
+  alone was 48 s). The script requires `PASS` for each expected step in its
+  report; it ignores intentionally skipped steps. House itself can exit 0
+  with `SKIP` when a URL is unreachable. The same script ran locally after
+  `bun run build` in about 50 s on the dev box (2026-11-10), against 205 s for
+  one unsharded `house check --sitemap`.
   Tools the image lacks (bun, jq) come from GitHub releases via
   `scripts/ci/playwright-tools.sh`; `bun install --ignore-scripts` there
   skips better-sqlite3's implicit node-gyp build (no make in the image;
@@ -98,8 +105,9 @@ the gates only, no deploy.
   2026-11-10): two widths, fluid by screen size - running text on a
   centred reading column (~79 characters at 1280px to ~95 at 2560px,
   body 18 -> 20px, line height 1.6, one empty line between paragraphs),
-  tables, code, diagrams and card grids fill the content column (60-72rem),
-  the right sidebar only as wide as its TOC. Every
+  tables, code, diagrams and card grids fill the content column (60-72rem).
+  At viewport widths of 72rem and up, the right sidebar uses a preset fluid
+  width (`--toc-width: clamp(15rem, 12.5vw, 20rem)`). Every
   Markdown table is wrapped in `div.table-scroll` by `rehypeTableScroll`
   in `astro.config.mjs`, so a table whose words cannot fit scrolls
   instead of widening the page. Evidence:
@@ -124,32 +132,34 @@ the gates only, no deploy.
   one of the providers in `TAXONOMY` in `src/lib/taxonomy.mjs`), `group:`
   (required when the category has subcategories), and optional
   `featured: true` + `blurb:` (homepage card) and `aliases:` (old published
-  URLs, emitted as redirects - renaming or moving a doc means renaming the
-  file and adding its old URL here). The sidebar, redirects, and homepage
-  card grids are generated from frontmatter at config-load
-  (`src/lib/taxonomy.mjs`, `src/components/TopicCards.astro`) and validated
-  at build time (the `docsSchema` enums derive from `TAXONOMY`, so a category
-  edit is `TAXONOMY`-only; the generator fails on a missing category or a
-  colliding alias). Adding a doc = `bun run new` (prompts, scaffolds
-  frontmatter + skeleton) or write the doc and set frontmatter by hand.
+  URLs, emitted as redirects). To move a doc, rename the file, update internal
+  links and add its old published URL here. The sidebar and redirects are generated
+  at config-load (`src/lib/taxonomy.mjs`); `src/components/TopicCards.astro`
+  builds the homepage card grids from the docs collection when the homepage
+  renders. The `docsSchema` enums derive from `TAXONOMY`, so a category edit
+  is `TAXONOMY`-only. The generator rejects exact duplicate aliases; use
+  distinct routes, including when paths differ only by a trailing slash.
+  Use `bun run new` for starter frontmatter and headings, then check the
+  frontmatter parses and follow the section layout below.
   Sidebar entries carry a Guide/Reference badge stamped from the folder.
   Order within a group is guides first, then optional `sidebar.order`, then
-  title. Dev note: the sidebar and redirects are computed at server start,
-  and a watcher in `astro.config.mjs` restarts the dev server automatically
-  when a doc's frontmatter block changes (prose edits keep hot reload).
+  title. The sidebar and redirects are computed at server start. A watcher
+  in `astro.config.mjs` requests a Vite restart when frontmatter changes.
+  If navigation remains stale, stop and restart `bun dev`.
   Adding a CATEGORY is a deliberate edit to `TAXONOMY`, not something a doc
   can invent.
-- Every doc page ends with a "Linked from" list of the docs that link to
-  it and a collapsed link graph (docs in, the page, docs out; inline SVG
-  rendered at build time with `@hpcc-js/wasm`), both from the
-  `MarkdownContent` override (`src/components/MarkdownContent.astro` over
-  `src/lib/links.mjs`). Both carry `data-pagefind-ignore`: indexed, every
-  page matched searches for its neighbours' titles. A link
-  counts when it is a `](/guides/...)` or `](/reference/...)` link outside
-  fences and MDX comments, with or without a `#fragment`. A new doc must be
-  linked from at least one other doc: `tests/docs.test.ts` fails otherwise,
-  except for the docs frozen in `tests/no-inbound-baseline.json` (4 at
-  2026-10-21, 3 at 2026-11-18, 2 at 2026-11-30). Link one of those and remove it from the baseline in the same
+- A doc page shows a "Linked from" list when it has inbound doc links and
+  a collapsed link graph when it has inbound or outbound doc links (docs in,
+  the page, docs out; inline SVG rendered at build time with `@hpcc-js/wasm`).
+  The `MarkdownContent` override (`src/components/MarkdownContent.astro` over
+  `src/lib/links.mjs`) omits each block when it has no links to show. Both
+  carry `data-pagefind-ignore`: indexed, every page matched searches for its
+  neighbours' titles. A link counts when it is a `](/guides/...)` or
+  `](/reference/...)` link outside fences and MDX comments, with or without a
+  `#fragment`. A new doc must be linked from at least one other doc:
+  `tests/docs.test.ts` fails otherwise, except for the docs frozen in
+  `tests/no-inbound-baseline.json` (4 on 2026-10-21, 3 on 2026-11-05, 2 on
+  2026-11-18). Link one of those and remove it from the baseline in the same
   commit - a stale entry fails too.
 
 ## Public surface
@@ -186,11 +196,11 @@ checkout. Details: the `git-worktrees` skill.
   frontmatter for their old URLs, and Astro emits a redirect stub page at each.
   Do not infer that a doc exists from a built directory, and do not treat an
   unmatched one as a stale artifact.
-- **MDX reads `<` in prose as JSX.** `Micro <-> Small` or a bare `<ref>`
-  outside a code span fails the build with "Unexpected character". Write the
-  words, or put the placeholder in backticks. `bun test` catches it before
-  `astro build` does: the "parses as MDX" test runs the build's own parser
-  (`@mdx-js/mdx` with GFM and math) on every doc.
+- **MDX can read a bare `<` in prose as the start of a JSX tag.**
+  `Micro <-> Small` fails on the unexpected `-`; a bare `<ref>` fails because
+  the opening tag has no closing tag. Write the words, or put the literal in
+  backticks. `bun test` catches both before `astro build` does: the "parses as
+  MDX" test runs `@mdx-js/mdx` with GFM and math on every doc.
 
 ## Doc taxonomy
 
@@ -359,8 +369,11 @@ Cite the source path when answering from docs.erfi.io in chat, too.
   `abbreviations-ok: [TERM]`. Enforced by `tests/abbreviations.test.ts` (rules
   in `tests/lib/abbrev.ts`). To fix a doc, add the term to
   `data/abbreviations.json` (or a per-doc override when it means something else
-  there) and run `bun run abbrev:fix <doc>`: it only inserts ` (expansion)` and
-  refuses any other change. `bun run abbrev:glossary` drafts entries for new
+  there) and run `bun run abbrev:fix <doc>`. Document edits are insertion-only:
+  the fixer adds ` (expansion)`. It can also insert the same expansion into a
+  matching `mustContain` or source-matching `htmlContains` string in
+  `tests/lib/pins.ts` if the insertion changed the pinned text. Review both
+  diffs. `bun run abbrev:glossary` drafts entries for new
   terms with a model (`ABBREV_MODEL`, default `google/gemini-4-argon`, via
   OpenRouter: `sx OPENROUTER_API_KEY=OPENROUTER_API_KEY -- ...`); review them
   by hand before running the fixer. It skips terms already in the file, so
@@ -369,19 +382,27 @@ Cite the source path when answering from docs.erfi.io in chat, too.
 - **One name for one thing.** Do not mix an abbreviation with its expansion in
   the same doc (config/configuration, database/db, auth/authentication). Pick
   the form the doc already uses most and hold it; introducing a third form is
-  worse than either. Enforced by the `prose-terms` sensor against
-  `.prose-lint.json`, ratcheted from `.prose-terms-baseline.json` so only NEW
-  rotation fails - docs predating the check are frozen where they stand rather
-  than retro-fixed. Terms of art that only look like synonyms are deliberately
-  absent from that config: `client` is a client library, not a person, and in
-  the tenancy docs a customer has users, so collapsing those would make the
-  prose wrong.
+  worse than either. The `prose-terms` loop sensor in `.pi/harness.json` targets
+  only `reference/postgres-entity-graphs.mdx`. Its `.prose-lint.json` term
+  sets report rotation when two or more variants each appear at least twice
+  after masking frontmatter, code and link targets. With `--no-max --no-counters`,
+  only an increase in the overall prose score of more than 0.01 over a matching
+  `.prose-terms-baseline.json` entry fails. The score includes nominalisations
+  as well as rotation. The baseline has no entry for the configured path, so
+  the sensor currently reports findings without a score gate. Terms of art
+  that only look like synonyms are deliberately absent from the config:
+  `client` is a client library, not a person, and in the tenancy docs a
+  customer has users, so collapsing those would make the prose wrong.
 - **Never delete a measured number to shorten a sentence.** Any figure,
   backticked identifier or URL in the committed revision must survive the edit.
-  The `prose-facts` sensor diffs them against HEAD. If a number genuinely no
-  longer applies, drop it in its own commit with the reason - not as a side
-  effect of tightening prose. This corpus is worth reading because of its
-  numbers; a sentence that reads better without them is a worse sentence.
+  The `prose-facts` loop sensor also targets only `reference/postgres-entity-graphs.mdx`.
+  It compares the working file with `HEAD` after stripping frontmatter and
+  masking fenced code. It fails if any distinct number, backticked span or
+  HTTP(S) URL matched by the extractor disappears. It does not check how often
+  or where a value appears. `--no-max` switches off the score ceiling; the
+  sentence-length counters still run. Neither loop sensor runs in `bun run build`.
+  If a number genuinely no longer applies, drop it in its own commit with the
+  reason - not as a side effect of tightening prose.
 - **Spelling: British -ise** (normalise, organise, optimise). The corpus
   convention, same as email/reply writing. Post-contract docs were
   normalised 2026-08-28; pre-contract docs still carry American -ize in
@@ -417,13 +438,13 @@ Cite the source path when answering from docs.erfi.io in chat, too.
 - **ASCII punctuation only** in prose/headings/commits. No em/en dashes (use `-`),
   no smart quotes, no ellipsis char. The `ascii-punctuation-guard` enforces this.
 - Arrows in prose: `->` (renders literally; SmartyPants leaves it alone).
-- Never ` -- ` in prose (SmartyPants turns it into an en-dash). Use ` - `.
+- Never ` -- ` in prose (SmartyPants turns it into an em dash). Use ` - `.
 - Literal `$` -> `\$` (see Pipeline facts).
-- Diagrams: `dot` (graphviz) for architecture; Mermaid also available. Theming is
-  NOT automatic - custom.css maps black text/strokes to `currentColor` and gives
-  nodes/clusters neutral fills, but only if the dot source carries NO colors and
-  opts out of the graph background. Every `dot` fence must start with the house
-  boilerplate (copy from `reference/caching.mdx`):
+- Diagrams: use `dot` fences for Graphviz diagrams. The site renders those as
+  SVG; Mermaid fences display as code. `custom.css` maps black text and strokes
+  to `currentColor` and gives nodes and clusters neutral fills when the dot
+  source has no colours and opts out of the graph background. Every `dot` fence
+  must start with the house boilerplate (copy from `reference/caching.mdx`):
   ```
   digraph {
     rankdir=LR; bgcolor="transparent"; nodesep=0.3; ranksep=0.7;
@@ -467,31 +488,37 @@ negative parallelism, participle tails, rhythm triplets, metaphors) are a CI
 gate since 2026-11-18: the `prose-tells` job runs
 `bun run check:tells --changed <base>` (`scripts/tell-review.ts`, prompt in
 `scripts/tell-review-prompt.md`, gemini-4-argon via OpenRouter, repo secret
-`OPENROUTER_API_KEY`) on the paragraphs, titles and headings a push or PR
-touched, and any flag blocks `build-and-deploy`. Run it before pushing:
+`OPENROUTER_API_KEY`). In `src/content/docs`, it selects recognised paragraphs,
+titles, headings and homepage blurbs that overlap at least one new-side line
+of `git diff -U0`. Deletion-only hunks supply no lines to review. An accepted
+flag blocks `build-and-deploy`. Run it before pushing:
 `sx OPENROUTER_API_KEY=OPENROUTER_API_KEY -- bun run check:tells --changed`.
-With no revision it diffs against the upstream branch, the same base CI
-uses, so unpushed commits are covered (with `HEAD` as the base, a CI run
-failed on a commit the local run never saw). The model varies run to run:
-a paragraph that passed once can draw a flag on the next run.
-Reword a real flag; clear a wrong one for that doc with
-`{/* tells-ok: <quote> */}` (does not render). A quote not in the doc is
-dropped, and an unreachable model fails the job (exit 2). The model only
-sees touched paragraphs, so an old doc's existing tells block nothing until
-someone edits that paragraph; the 2026-11-18 corpus sweep is in
-`docs/research/raw/2026-11-18-tell-sweep/`. To clear flags in bulk, use
+The local default is the configured upstream, or `HEAD` without one. The diff
+includes tracked working-tree edits. CI passes the PR base SHA or the commit
+before the push, falling back to `HEAD~1` if that base is missing or invalid.
+A local run against `HEAD` once missed an unpushed commit that then failed CI.
+The model varies run to run: a paragraph that passed once can draw a flag on
+its next review. Reword a real flag; clear a wrong one for that doc with
+`{/* tells-ok: <quote> */}` (does not render). The checker drops flags whose
+quote does not match eligible text or matches a clearance. A review error,
+including an unreachable model, fails the job (exit 2). The 2026-11-18 corpus
+sweep is in `docs/research/raw/2026-11-18-tell-sweep/`. To clear flags in bulk, use
 `sx OPENROUTER_API_KEY=OPENROUTER_API_KEY -- bun scripts/tell-fix.ts <docs>`:
 it rewrites only flagged paragraphs (`TELL_FIX_MODEL`, default
-`moonshotai/kimi-k3.1-pro`; the re-review uses `TELL_MODEL`) and refuses any rewrite
-that changes a number, code span, URL, link or footnote, drops over 40% of
-the words, removes a string pinned in `tests/lib/pins.ts`, or still draws a
-flag. It cannot see meaning: on 2026-11-18 a reviewer model reading the
-word diff sent back 31 of 211 and 14 of 77 rewrites (merged lists, lost
-qualifiers and provenance), so always read the diff, or have another model
-read it, before committing. Agent workers editing freely did worse (facts
-lost in 5 of 74 docs, real tells cleared with tells-ok). `erfi-review --changed` (local
-model, exit 0) is still there as a free pre-check, but it missed most of the
-tells the gate catches. New docs must conform fully. When
+`moonshotai/kimi-k3.1-pro`; the re-review uses `TELL_MODEL`). A non-empty
+rewrite must keep each matched number, code span, URL, link target and footnote
+reference the same number of times and add none. At least 60% of the original
+words must still occur in the rewrite. Every rewrite must preserve any `mustContain` pin
+it touches in `tests/lib/pins.ts` and pass re-review. The guard allows an empty
+rewrite when the original body has at most 25 words and no matched fact tokens,
+provided it preserves those pins. These checks do not verify meaning: on
+2026-11-18 a reviewer model reading the word diff sent back 31 of 211 and 14 of
+77 rewrites (merged lists, lost qualifiers and provenance), so always read the
+diff, or have another model read it, before committing. Agent workers editing
+freely did worse (facts lost in 5 of 74 docs, real tells cleared with tells-ok).
+`erfi-review --changed` is a free advisory pre-check: it exits 0 even with flags
+unless `--strict` is set, and exits 3 if no reviewer answers. It missed most
+of the tells the CI gate catches. New docs must conform fully. When
 making a substantial edit to an older doc, bring the touched sections into
 conformance (heading case, ASCII punctuation, section skeleton); a wholesale
 rewrite just for style is not required.
@@ -512,31 +539,33 @@ syntax only, and ask the author before a style pass on any doc older than
 
 ## Verify before done
 
-Run `bun run build` and confirm:
+Run `bun run build` and confirm exit 0. It runs `tsc --noEmit`, the source
+suite, `astro build`, then the suite again with `CHECK_BUILT=1`. The build
+command does not trigger House's rendered checks or the model-based prose
+review; those run in separate CI jobs. External reachability runs on its own
+schedule or by opt-in. Check the output for:
 - `tsc --noEmit` passes. It is the first step of `build` since 2026-10-30
   (`typescript` is a devDependency, so CI runs the same compiler); before that
-  typecheck sat outside the gate and five errors accumulated unnoticed. `src/types/hpcc-wasm-graphviz.d.ts` stands in for types the
-  `@hpcc-js/wasm` package references but does not install.
-- exit 0. The page count is no longer a number to keep in your head: `tests/
-  docs.test.ts` asserts built pages minus redirect stubs equals the doc count,
-  so a doc that stops building fails the build instead of quietly shrinking the
-  site. That check exists because this line used to carry the count by hand and
-  had already drifted - it read "37 docs plus two redirect stubs" when the
-  corpus was 36 docs and three stubs, and only summed correctly by accident.
-  A doc with `draft: true` does not build, which is the case this catches.
-- `bun test` is green. ALL doc checks live in `tests/` and run inside `bun run build`,
-  so a defect fails the build instead of appearing on the page. `scripts/` holds
-  tooling only (`new-doc.ts`, the scaffolder; `rentry-export.ts`, which turns a
-  doc into rentry.co markdown for an off-site copy; `pasteriser-export.ts`, which
-  turns a set of docs into a multi-page pasteriser.io paste with footnotes, page
-  links and dot fences kept for pasteriser to draw, published with `pasteriser publish <outdir>`;
-  `set-lab-pin.sh <sha>`, which replaces the `PINHASH` placeholder in docs and pins
-  with a real supabase-lab commit and checks each URL returns 200) -
-  checks live here in `tests/`,
-  after the old verify scripts were either absorbed or found to be vacuous. The one
-  exception is `scripts/tell-review.ts`, the prose-tells CI gate: it calls a model
-  over the network, so it cannot run inside the build; its pure logic is
-  unit-tested in `tests/tell-review.test.ts`.
+  typecheck sat outside the gate and five errors accumulated unnoticed.
+  `src/types/hpcc-wasm-graphviz.d.ts` stands in for types the `@hpcc-js/wasm`
+  package references but does not install.
+- The built-page checks pass. `tests/docs.test.ts` checks for an output file
+  for each non-draft doc and each declared alias. The aggregate check excludes the
+  homepage and pages with a meta refresh, but compares the result with the
+  source doc count including drafts. A draft is skipped by the per-page
+  check yet can still fail the equality because it does not build. The count
+  used to be maintained by hand: it read "37 docs plus two redirect stubs"
+  when the corpus was 36 docs and three stubs, and only summed correctly by
+  accident.
+- Both `bun test` passes are green. The old verification scripts were absorbed
+  into `tests/` or found to be vacuous. `scripts/` includes `new-doc.ts`, the
+  scaffolder; `rentry-export.ts`, which turns a doc into rentry.co markdown for
+  an off-site copy; `pasteriser-export.ts`, which prepares a multi-page
+  pasteriser.io paste with footnotes, page links and dot fences retained for
+  `pasteriser publish <outdir>`; and `set-lab-pin.sh <sha>`, which replaces
+  `PINHASH` in docs and pins with a real supabase-lab commit and checks each URL
+  returns 200. The build unit-tests the pure logic of `scripts/tell-review.ts`
+  in `tests/tell-review.test.ts`; the CI prose-tells job makes the model calls.
   - `tests/docs.test.ts` - corpus-wide structure: split tables, footnote balance,
     smart punctuation, math-risk dollars, internal links, draft links, dot-fence
     style, built-page assertions, and the taxonomy checks (every doc in the
@@ -546,9 +575,11 @@ Run `bun run build` and confirm:
     that neither reaches the search index. `tests/site-links.test.ts` unit-
     tests `src/lib/links.mjs`, including a real Graphviz render, and
     `tests/code-glue.test.ts` unit-tests the kit's `src/lib/code-glue.mjs`.
-  - `tests/anchors.test.ts` (built pass only) - every body link with a `#fragment`,
-    to another page or the same one, names an `id` that exists on the target page.
-    A renamed or removed heading fails here; keep the old slug with an explicit
+  - `tests/anchors.test.ts` (built pass only) - scans built guide and reference
+    pages from the rendered body marker onward for same-page and root-relative
+    fragment links without query strings. It decodes the fragment and checks
+    for an `id` on the built target. It skips generated footnote fragments and
+    missing target pages. Keep the old slug with an explicit
     `<a id="old-slug"></a>` (see the renames rule above) or fix the linking doc.
   - `tests/pins.test.ts` - per-doc pins: corrections that must not regress, claims
     that must not creep back, required sections, and the anchors other docs link to.
@@ -559,11 +590,12 @@ Run `bun run build` and confirm:
     Restore the file from a backup copy afterwards, never `git checkout <file>`: it destroys
     uncommitted edits in the same file.
   - `tests/identifiers.test.ts` - banned identifiers, read from a CI secret or a
-    local file outside the repo, so the list never reaches shell history, CI logs
-    or the repo. An absent list FAILS; the bash version reported PASS for weeks
-    with the list unset.
-  - `tests/links.test.ts` - external reachability, opt-in via
-    `bun run verify:docs:links`. Never gates the build: someone else's 503 is not a
+    local file outside the repo. A match under `src/` reports the file and up
+    to the first six characters of the term, followed by `...`. An absent list
+    fails; the bash version reported PASS for weeks with the list unset.
+  - `tests/links.test.ts` - external reachability for Markdown link targets,
+    enabled by `bun run verify:docs:links` locally and in the weekly link-check
+    workflow. `bun run build` does not enable it: someone else's 503 is not a
     defect here.
   - `tests/harness.test.ts` - checks about the checks, and it stops at two: every
     `verify:*` / `check:*` script is invoked by `build` or by a workflow (a check
@@ -577,9 +609,11 @@ Run `bun run build` and confirm:
     and, where a near-collision exists, the line it must not; the suite iterates the
     table, so a rule cannot be added without its cases and deleting a rule deletes
     them rather than leaving a passing test that guards nothing.
-- For a doc you edited with citations: every `[^slug]` resolves (no literal `[^`
-  left in the rendered HTML), and the References list item count == distinct slugs.
-- No new KaTeX spans from stray `$` (`grep -c 'class="katex' dist/.../index.html`).
+- For a doc you edited with citations: every `[^slug]` resolves outside code,
+  and the References list has one item per distinct cited slug.
+- Check for KaTeX from stray `$` on the edited page. To count inline and display
+  formulas, use `rg -o 'class="katex"' dist/.../index.html | wc -l`. `grep -c`
+  counts matching lines, which can hold more than one formula.
 - Casing-only heading edits do not change anchors (slugs are lowercased), so
   internal `#anchor` links stay valid.
 
@@ -608,9 +642,10 @@ Five rules that review passes on 2026-09-02 and 2026-09-03 kept re-deriving, now
   the evidence table stay resolvable after the lab moves on.
 - **Every lab-backed page ends in practices.** A "What to do about it"
   section (or the page's older equivalent), as a `Practice | Evidence | Module`
-  table; `tests/pins.test.ts` requires the heading on every such page. The
-  Practice cell is the imperative alone, under 90 characters. Do not drop an
-  API path or an identifier to hit that. Everything that justifies it (figures,
+  table. `tests/pins.test.ts` asserts heading presence for the fixed
+  `practicePages` list, including each listed exception. Add new lab-backed
+  pages to that list. The Practice cell is the imperative alone, under 90
+  characters. Do not drop an API path or an identifier to hit that. Everything that justifies it (figures,
   error codes, reasoning) goes in Evidence; Module names the module id that
   measured the claim. A page with a leading axis column keeps it, and the table
   is four columns, as `supabase-edge-function-limits` does with "Ceiling or
@@ -624,14 +659,15 @@ classes, provenance, sweeps) and the reviewer brief. Three of its regex-able
 rows gate the build via `LLM_MARKERS` (`undated-earlier-run`,
 `pass-band-as-measurement`, `unsourced-reported-to`).
 
-Resist tooling it. An earlier attempt mapped published claims to ids in a private lab
-ledger, vendored a public status snapshot so CI could resolve them, and added a
-freshness check to police the snapshot. Three mechanisms, and the one doing real work
-- asserting the published text still appears in the doc - never needed any of them.
-The status half was circular in CI: it compared two generated files. If you reach for
-this again, first answer "verified by whom, against what?" - for a private lab and a
-public site, the honest answer is that the author is the guarantor and the evidence
-table is how that is declared.
+An earlier attempt mapped published claims to ids in a private lab ledger and
+vendored a public status snapshot. CI checked the snapshot against expected
+statuses in the doc frontmatter, with both inputs supplied by the author. The
+freshness check that compared the snapshot with the ledger was local-only and
+skipped when the private ledger was absent. The check for whether published
+text still appears in the doc needed neither the ledger nor the snapshot. The
+provenance machinery was removed. Keep the evidence check manual: for evidence
+in a private lab, the author vouches for the claim and records how it was checked
+in the evidence table.
 
 ## Loop run history
 
