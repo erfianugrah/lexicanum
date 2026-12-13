@@ -155,10 +155,7 @@ export function collectDocMeta() {
           `${id}: category "${data.category}" requires a group (${category.groups.map((g) => g.id).join(", ")})`,
         );
       }
-      // Match the Astro glob loader's default ID and frontmatter override.
-      const slug = data.slug
-        ? String(data.slug)
-        : id.split("/").map((part) => githubSlug(part)).join("/").replace(/\/index$/, "");
+      const slug = docSlug(id, data);
       docs.push({
         id,
         slug,
@@ -199,8 +196,17 @@ export function routeIdentity(pathname) {
   return posix.normalize(`/${pathname}`).replace(/\/$/, "").normalize() || "/";
 }
 
+// Match the Astro glob loader's default ID and frontmatter override. Exported
+// so the built-output tests derive fixture routes through the same rules the
+// site build uses, instead of re-implementing them.
+export function docSlug(id, data) {
+  return data.slug
+    ? String(data.slug)
+    : id.split("/").map((part) => githubSlug(part)).join("/").replace(/\/index$/, "");
+}
+
 // Starlight also strips a final /index from an explicit collection slug.
-function docRoute(slug) {
+export function docRoute(slug) {
   return routeIdentity(slug === "index" ? "" : slug.replace(/\/index$/, ""));
 }
 

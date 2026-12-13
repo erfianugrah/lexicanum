@@ -8,8 +8,8 @@
  */
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, sep } from "node:path";
-import { slug as githubSlug } from "github-slugger";
-import { routeIdentity } from "../../src/lib/taxonomy.mjs";
+import { parse as parseYaml } from "yaml";
+import { docRoute, docSlug, routeIdentity } from "../../src/lib/taxonomy.mjs";
 import { parseMdx, type Doc } from "./mdx";
 
 export const ROOT = new URL("../..", import.meta.url).pathname;
@@ -82,18 +82,30 @@ export function builtPath(slugOrDocPath: string, dist = DIST): string {
 const redirectHeader = /^<!doctype html>\s*<title>Redirecting to: ([^<]+)<\/title>\s*<meta http-equiv="refresh" content="\d+;url=\1">\s*<meta name="robots" content="noindex">/;
 
 /**
- * The built route a doc occupies, with the same rules the site build uses:
- * the Astro default ID slugifies each path segment (a source named
- * "Upper Case" builds at "upper-case"), a frontmatter `slug` overrides it,
- * and a trailing /index is stripped. Normalised through routeIdentity so
- * Unicode spellings compare equal.
+ * A doc as the built-output comparison sees it: source path, draft flag and
+ * the route the Astro build emits it at. `route` may be precomputed
+ * (fixtureDoc); otherwise it derives from the frontmatter through the
+ * taxonomy's own slug rules, the same derivation the site build uses.
  */
-function docRoute(doc: Doc): string {
-  const id = doc.path.replace(/\.(mdx|md)$/, "");
-  const slug = doc.frontmatter.slug
-    ? String(doc.frontmatter.slug)
-    : id.split("/").map((part) => githubSlug(part)).join("/");
-  return routeIdentity(slug === "index" ? "" : slug.replace(/\/index$/, ""));
+export interface BuiltDoc {
+  path: string;
+  isDraft: boolean;
+  route?: string;
+  frontmatter?: Record<string, unknown>;
+}
+
+/**
+ * A fixture doc with its frontmatter parsed as real YAML: a quoted `slug:`
+ * value is the string the quotes suggest, not a string that still carries
+ * them. The route derives through the taxonomy's docSlug/docRoute, so a
+ * fixture route and a real build route cannot drift apart.
+ */
+export function fixtureDoc(path: string, raw: string): BuiltDoc {
+  const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!fm) throw new Error(`${path}: no frontmatter block`);
+  const data = (parseYaml(fm[1]) ?? {}) as Record<string, unknown>;
+  const id = path.replace(/\.(mdx|md)$/, "");
+  return { path, isDraft: data.draft === true, route: docRoute(docSlug(id, data)) };
 }
 
 /** A built page's route: the homepage is "/", a doc page is its directory. */
@@ -102,50 +114,74 @@ function artifactRoute(path: string): string {
 }
 
 /**
- * Two redirect destinations are the same when they are URL-equivalent: a
- * built page may percent-encode a Unicode target, so decode before the
- * routeIdentity comparison both sides go through.
+ * Two redirect destinations are the same when they are the same same-origin
+ * route: a built page may percent-encode a Unicode target, so decode before
+ * the routeIdentity comparison both sides go through. An encoded path
+ * separator stays encoded - %2F must not decode into a route boundary - and
+ * a target carrying a scheme or host is never normalised into a same-origin
+ * route.
  */
 function sameTarget(a: string, b: string): boolean {
-  const decode = (value: string) => {
+  const routeOf = (value: string): string | undefined => {
+    if (!value.startsWith("/") || value.startsWith("//")) return undefined;
+    if (/%2f|%5c/i.test(value)) return undefined;
     try {
-      return decodeURIComponent(value);
+      return routeIdentity(decodeURIComponent(value));
     } catch {
-      return value;
+      return undefined;
     }
   };
-  return routeIdentity(decode(a)) === routeIdentity(decode(b));
+  const ra = routeOf(a);
+  return ra !== undefined && ra === routeOf(b);
 }
 
 /** Compare production pages with published docs and declared redirects. */
 export function inspectBuiltDocs(
-  docs: readonly Doc[],
+  docs: readonly BuiltDoc[],
   dist = DIST,
   redirects: Readonly<Record<string, string>> = {},
 ) {
-  const artifacts = new Map(builtPages(dist).map((path) => [
-    artifactRoute(path), redirectHeader.exec(readFileSync(join(dist, path), "utf8"))?.[1],
-  ]));
+  // Count physical artifacts, not routes deduplicated by canonical identity:
+  // two raw files that normalise to one route are a collision to diagnose,
+  // not a page to fold away.
+  const artifacts = builtPages(dist).map((path) => ({
+    path,
+    route: artifactRoute(path),
+    target: redirectHeader.exec(readFileSync(join(dist, path), "utf8"))?.[1],
+  }));
+  const byRoute = new Map<string, (typeof artifacts)[number][]>();
+  for (const artifact of artifacts) {
+    const list = byRoute.get(artifact.route) ?? [];
+    list.push(artifact);
+    byRoute.set(artifact.route, list);
+  }
+  const collisions = [...byRoute.entries()]
+    .filter(([, list]) => list.length > 1)
+    .map(([route, list]) => ({ route, paths: list.map((a) => a.path) }));
+
   const validAliases = new Set<string>();
   const missingAliases: string[] = [];
   for (const [alias, target] of Object.entries(redirects)) {
     const route = routeIdentity(alias);
-    const built = artifacts.get(route);
-    if (built !== undefined && sameTarget(built, target)) validAliases.add(route);
+    const list = byRoute.get(route) ?? [];
+    const valid = list.length > 0
+      && list.every((a) => a.target !== undefined && sameTarget(a.target, target));
+    if (valid) validAliases.add(route);
     else missingAliases.push(alias);
   }
 
   const missing: string[] = [];
   const publishedDrafts: string[] = [];
   for (const doc of docs) {
-    const route = docRoute(doc);
-    const hasPage = artifacts.has(route) && artifacts.get(route) === undefined;
-    if (doc.isDraft && hasPage) publishedDrafts.push(doc.path);
-    if (!doc.isDraft && !hasPage) missing.push(doc.path);
+    const route = doc.route
+      ?? docRoute(docSlug(doc.path.replace(/\.(mdx|md)$/, ""), doc.frontmatter ?? {}));
+    const realPage = (byRoute.get(route) ?? []).some((a) => a.target === undefined);
+    if (doc.isDraft && realPage) publishedDrafts.push(doc.path);
+    if (!doc.isDraft && !realPage) missing.push(doc.path);
   }
   const expected = docs.filter((doc) => !doc.isDraft).length;
-  const actual = [...artifacts.keys()].filter((p) => p !== "/" && !validAliases.has(p)).length;
-  return { total: artifacts.size, expected, actual, missing, publishedDrafts, missingAliases };
+  const actual = artifacts.filter((a) => a.route !== "/" && !validAliases.has(a.route)).length;
+  return { total: artifacts.length, expected, actual, missing, publishedDrafts, missingAliases, collisions };
 }
 
 /**

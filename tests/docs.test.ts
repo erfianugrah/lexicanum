@@ -280,6 +280,9 @@ describe.skipIf(!CHECK_BUILT)("built output", () => {
     // finds more pages than the published doc count.
     expect(coverage.total).toBeGreaterThan(coverage.expected);
     expect(coverage.actual).toBe(coverage.expected);
+    // Physical artifacts are counted without deduplication, so two files
+    // that normalise to one route would surface here as a collision.
+    expect(coverage.collisions).toEqual([]);
   });
 
   test("every declared alias produced a redirect stub", () => {

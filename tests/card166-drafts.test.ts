@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { inspectBuiltDocs } from "./lib/corpus";
+import { inspectBuiltDocs, fixtureDoc } from "./lib/corpus";
 import { parseMdx } from "./lib/mdx";
 
 const docs = [
@@ -48,6 +48,7 @@ test("production count excludes drafts, the homepage, and redirect stubs", () =>
     missing: [],
     publishedDrafts: [],
     missingAliases: [],
+    collisions: [],
   });
 });
 
@@ -158,6 +159,70 @@ test("only declared redirects to the expected target are exempt from the count",
   expect(inspect()).toMatchObject({
     expected: 1,
     actual: 3,
+    missingAliases: ["/reference/old/"],
+  });
+});
+
+test("a quoted slug override routes the doc where the Astro build emitted it", () => {
+  // Fixture mini-corpus shaped like Astro build output: frontmatter parsed
+  // as real YAML, so the quoted slug value is the route string itself, and
+  // the route derives through the taxonomy's own slug rules.
+  const quoted = fixtureDoc(
+    "reference/quoted.mdx",
+    '---\ntitle: Quoted\nslug: "reference/quoted"\n---\nQuoted text.',
+  );
+  writePage("reference/quoted/index.html");
+
+  expect(inspectBuiltDocs([quoted], dist, redirects)).toMatchObject({
+    total: 3,
+    expected: 1,
+    actual: 1,
+    missing: [],
+    publishedDrafts: [],
+    missingAliases: [],
+    collisions: [],
+  });
+});
+
+test("two raw output files sharing one canonical identity are counted and diagnosed", () => {
+  // The same route spelled NFC and NFD: two physical artifacts on disk,
+  // one canonical identity. The count keeps both; the collision names the
+  // route so a stray artifact is visible instead of folded away.
+  writePage("guides/published/index.html");
+  writePage("reference/cafe\u0301/index.html"); // NFD: e + combining acute
+  writePage("reference/caf\u00e9/index.html"); // NFC: precomposed e-acute
+
+  const result = inspect();
+  expect(result.total).toBe(5);
+  expect(result.actual).toBe(3);
+  expect(result.collisions).toHaveLength(1);
+  expect(result.collisions[0].route).toBe("/reference/cafe\u0301".normalize());
+  expect(result.collisions[0].paths).toHaveLength(2);
+});
+
+test("a redirect to an untrusted origin is never a same-origin target", () => {
+  writePage("guides/published/index.html");
+  // A userinfo host that reads like the site but is not: the target carries
+  // a scheme, so it is never normalised into a same-origin route.
+  writePage("reference/old/index.html",
+    redirectHtml("/reference/old/", "https://erfi.dev@example.com/steal"));
+
+  expect(inspect()).toMatchObject({
+    expected: 1,
+    // The off-site redirect artifact still counts as a physical page.
+    actual: 2,
+    missing: [],
+    missingAliases: ["/reference/old/"],
+  });
+});
+
+test("an encoded path separator does not make two routes equivalent", () => {
+  writePage("guides/published/index.html");
+  // %2F stays encoded: decoding it into a route boundary would equate two
+  // different routes.
+  writePage("reference/old/index.html", redirectHtml("/reference/old/", "/reference/deep%2Fpath"));
+
+  expect(inspect({ "/reference/old/": "/reference/deep/path" })).toMatchObject({
     missingAliases: ["/reference/old/"],
   });
 });

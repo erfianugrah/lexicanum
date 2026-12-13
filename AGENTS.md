@@ -559,6 +559,9 @@ schedule or by opt-in. Check the output for:
   for a redirect stub to its configured target. An alias can occupy a draft
   path. The aggregate check excludes the homepage and matching alias stubs
   and compares the remaining `index.html` files with the non-draft source count.
+  The comparison counts physical artifacts without deduplication: two files
+  that normalise to one canonical route surface as a collision, not a folded
+  page.
   The count used to be maintained by hand: it read "37 docs plus two redirect
   stubs" when the corpus was 36 docs and three stubs, and only summed correctly
   by accident.
