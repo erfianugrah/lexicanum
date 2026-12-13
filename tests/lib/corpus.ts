@@ -55,9 +55,9 @@ export function collectDocs(): Doc[] {
  * does not return it, so callers comparing against the doc count must exclude
  * it.
  */
-export function builtPages(): string[] {
-  if (!existsSync(DIST)) return [];
-  return (readdirSync(DIST, { recursive: true }) as string[])
+function builtPages(dist: string): string[] {
+  if (!existsSync(dist)) return [];
+  return (readdirSync(dist, { recursive: true }) as string[])
     .map(String)
     .filter((p) => p === "index.html" || p.endsWith(`${sep}index.html`));
 }
@@ -71,8 +71,25 @@ export function readSource(slug: string): { path: string; text: string } | undef
 }
 
 /** Built page path for a slug or a doc path (extension optional). */
-export function builtPath(slugOrDocPath: string): string {
-  return join(DIST, `${slugOrDocPath.replace(/\.(mdx|md)$/, "")}/index.html`);
+export function builtPath(slugOrDocPath: string, dist = DIST): string {
+  return join(dist, `${slugOrDocPath.replace(/\.(mdx|md)$/, "")}/index.html`);
+}
+
+/** Compare production pages with the source corpus, including draft path checks. */
+export function inspectBuiltDocs(docs: readonly Doc[], dist = DIST) {
+  const built = builtPages(dist);
+  const actual = built.filter((p) =>
+    p !== "index.html" && !readFileSync(join(dist, p), "utf8").includes('http-equiv="refresh"'),
+  ).length;
+  const missing: string[] = [];
+  const publishedDrafts: string[] = [];
+  for (const doc of docs) {
+    const exists = existsSync(builtPath(doc.path, dist));
+    if (doc.isDraft && exists) publishedDrafts.push(doc.path);
+    if (!doc.isDraft && !exists) missing.push(doc.path);
+  }
+  const expected = docs.filter((doc) => !doc.isDraft).length;
+  return { total: built.length, expected, actual, missing, publishedDrafts };
 }
 
 /**
