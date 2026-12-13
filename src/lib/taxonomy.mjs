@@ -120,6 +120,13 @@ const DIRS = ["guides", "reference"];
 
 let cache = null;
 
+/** Read the YAML frontmatter used to derive document routes. */
+export function docFrontmatter(id, raw) {
+  const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!fm) throw new Error(`${id}: no frontmatter block`);
+  return parse(fm[1]) ?? {};
+}
+
 /** Read every doc's id, title, and taxonomy frontmatter (memoized). */
 export function collectDocMeta() {
   // Config load calls this via buildSidebar AND buildRedirects; the memo
@@ -132,9 +139,7 @@ export function collectDocMeta() {
       if (!file.endsWith(".mdx") && !file.endsWith(".md")) continue;
       const id = `${dir}/${file.replace(/\.(mdx|md)$/, "")}`;
       const raw = readFileSync(join(DOCS_ROOT, dir, file), "utf8");
-      const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-      if (!fm) throw new Error(`${id}: no frontmatter block`);
-      const data = parse(fm[1]);
+      const data = docFrontmatter(id, raw);
       if (data.draft) continue;
       if (!data.category) throw new Error(`${id}: frontmatter has no category`);
       const category = TAXONOMY.find((c) => c.id === data.category);

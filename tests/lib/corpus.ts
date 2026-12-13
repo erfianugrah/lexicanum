@@ -8,8 +8,7 @@
  */
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, sep } from "node:path";
-import { parse as parseYaml } from "yaml";
-import { docRoute, docSlug, routeIdentity } from "../../src/lib/taxonomy.mjs";
+import { docFrontmatter, docRoute, docSlug, routeIdentity } from "../../src/lib/taxonomy.mjs";
 import { parseMdx, type Doc } from "./mdx";
 
 export const ROOT = new URL("../..", import.meta.url).pathname;
@@ -81,33 +80,6 @@ export function builtPath(slugOrDocPath: string, dist = DIST): string {
 // string in a page's prose, code or comments does not identify a redirect.
 const redirectHeader = /^<!doctype html>\s*<title>Redirecting to: ([^<]+)<\/title>\s*<meta http-equiv="refresh" content="\d+;url=\1">\s*<meta name="robots" content="noindex">/;
 
-/**
- * A doc as the built-output comparison sees it: source path, draft flag and
- * the route the Astro build emits it at. `route` may be precomputed
- * (fixtureDoc); otherwise it derives from the frontmatter through the
- * taxonomy's own slug rules, the same derivation the site build uses.
- */
-export interface BuiltDoc {
-  path: string;
-  isDraft: boolean;
-  route?: string;
-  frontmatter?: Record<string, unknown>;
-}
-
-/**
- * A fixture doc with its frontmatter parsed as real YAML: a quoted `slug:`
- * value is the string the quotes suggest, not a string that still carries
- * them. The route derives through the taxonomy's docSlug/docRoute, so a
- * fixture route and a real build route cannot drift apart.
- */
-export function fixtureDoc(path: string, raw: string): BuiltDoc {
-  const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-  if (!fm) throw new Error(`${path}: no frontmatter block`);
-  const data = (parseYaml(fm[1]) ?? {}) as Record<string, unknown>;
-  const id = path.replace(/\.(mdx|md)$/, "");
-  return { path, isDraft: data.draft === true, route: docRoute(docSlug(id, data)) };
-}
-
 /** A built page's route: the homepage is "/", a doc page is its directory. */
 function artifactRoute(path: string): string {
   return path === "index.html" ? "/" : routeIdentity(path.replace(/index\.html$/, ""));
@@ -123,7 +95,7 @@ function artifactRoute(path: string): string {
  */
 function sameTarget(a: string, b: string): boolean {
   const routeOf = (value: string): string | undefined => {
-    if (!value.startsWith("/") || value.startsWith("//")) return undefined;
+    if (!value.startsWith("/") || value.startsWith("//") || /[\\?#\x00-\x1f]/.test(value)) return undefined;
     if (/%2f|%5c/i.test(value)) return undefined;
     try {
       return routeIdentity(decodeURIComponent(value));
@@ -137,7 +109,7 @@ function sameTarget(a: string, b: string): boolean {
 
 /** Compare production pages with published docs and declared redirects. */
 export function inspectBuiltDocs(
-  docs: readonly BuiltDoc[],
+  docs: readonly Pick<Doc, "path" | "raw">[],
   dist = DIST,
   redirects: Readonly<Record<string, string>> = {},
 ) {
@@ -172,14 +144,20 @@ export function inspectBuiltDocs(
 
   const missing: string[] = [];
   const publishedDrafts: string[] = [];
+  let expected = 0;
   for (const doc of docs) {
-    const route = doc.route
-      ?? docRoute(docSlug(doc.path.replace(/\.(mdx|md)$/, ""), doc.frontmatter ?? {}));
+    // The prose scanner's frontmatter is not YAML. Use the same source
+    // metadata and route derivation as the site configuration.
+    const data = docFrontmatter(doc.path, doc.raw);
+    const route = docRoute(docSlug(doc.path.replace(/\.(mdx|md)$/, ""), data));
     const realPage = (byRoute.get(route) ?? []).some((a) => a.target === undefined);
-    if (doc.isDraft && realPage) publishedDrafts.push(doc.path);
-    if (!doc.isDraft && !realPage) missing.push(doc.path);
+    if (data.draft === true) {
+      if (realPage) publishedDrafts.push(doc.path);
+    } else {
+      expected++;
+      if (!realPage) missing.push(doc.path);
+    }
   }
-  const expected = docs.filter((doc) => !doc.isDraft).length;
   const actual = artifacts.filter((a) => a.route !== "/" && !validAliases.has(a.route)).length;
   return { total: artifacts.length, expected, actual, missing, publishedDrafts, missingAliases, collisions };
 }
