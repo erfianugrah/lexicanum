@@ -10,7 +10,7 @@
  * Runs as part of `bun run build`, so a structural defect fails the build rather
  * than being noticed on the published page.
  */
-import { describe, expect, test } from "bun:test";
+import { beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import {
@@ -23,7 +23,7 @@ import {
   splitTables,
 } from "./lib/mdx";
 import { join } from "node:path";
-import { builtPages, builtPath, CHECK_BUILT, collectDocs, DIST } from "./lib/corpus";
+import { builtPath, CHECK_BUILT, collectDocs, DIST, inspectBuiltDocs } from "./lib/corpus";
 import { buildRedirects, buildSidebar } from "../src/lib/taxonomy.mjs";
 
 const docs = collectDocs();
@@ -262,29 +262,24 @@ describe.skipIf(!CHECK_BUILT)("built output", () => {
       html: builtPath(d.path),
     }));
 
+  let coverage: ReturnType<typeof inspectBuiltDocs>;
+  beforeAll(() => {
+    coverage = inspectBuiltDocs(docs);
+  });
+
   test("every non-draft doc produced a page", () => {
-    expect(pages.filter((p) => !existsSync(p.html)).map((p) => p.doc.path)).toEqual([]);
+    expect(coverage.missing).toEqual([]);
+  });
+
+  test("no draft doc produced a page", () => {
+    expect(coverage.publishedDrafts).toEqual([]);
   });
 
   test("every built page is a doc or a declared redirect", () => {
-    // AGENTS.md tracked the page count as a hand-maintained number, and it had
-    // already drifted: "37 docs plus two redirect stubs" was wrong on both terms
-    // and only summed correctly by accident. Derive it instead. A redirect stub
-    // is identifiable by the meta refresh Astro emits for a declared redirect,
-    // so an unexplained page - a stale artifact, or a doc silently dropped - has
-    // nowhere to hide.
-    const built = builtPages();
-    // Guards the walk itself: an empty dist would make every filter below
-    // vacuous and the equality would only hold when the corpus is also empty.
-    expect(built.length).toBeGreaterThan(docs.length);
-    // The site homepage is a built page but not a collection doc, so
-    // collectDocs() does not return it. Excluded by name rather than by
-    // subtracting one, so the assertion still reads as an equality.
-    const contentPages = built.filter((p) => p !== "index.html");
-    const stubs = contentPages.filter((p) =>
-      readFileSync(join(DIST, p), "utf8").includes('http-equiv="refresh"'),
-    );
-    expect(contentPages.length - stubs.length).toBe(docs.length);
+    // The homepage is outside the collection and guarantees that the walk
+    // finds more pages than the published doc count.
+    expect(coverage.total).toBeGreaterThan(coverage.expected);
+    expect(coverage.actual).toBe(coverage.expected);
   });
 
   test("every declared alias produced a redirect stub", () => {
