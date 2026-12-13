@@ -88,8 +88,7 @@ aliases:                  # optional: old published URLs, emitted as redirects
 
 ### Deploy and cache purge
 
-This section supersedes the deployment description in `AGENTS.md`. In Forgejo,
-`build-and-deploy` reports publication. After it succeeds, the dependent
+In Forgejo, `build-and-deploy` reports publication. After it succeeds, the
 `purge-cloudflare-cache` job requests a hostname purge for `erfi.dev`.
 To purge the entire zone as well, enable `purge_zone` when manually dispatching
 Build and Deploy. The host purge still runs if the requested zone purge fails.

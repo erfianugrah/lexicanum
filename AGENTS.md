@@ -3,24 +3,29 @@
 Astro + Starlight docs site (MDX). This file is the authoring system: doc types,
 skeletons, the citation convention, and house style. Follow it for every new doc
 and every edit. Build with `bun run build`; dev with `bun dev` (localhost:4321).
-The manual deploy command, `bun run deploy`, runs `wrangler deploy` followed
-by a best-effort zone cache purge (`scripts/purge-cache.ts`). The Workers
-assets platform serves HTML from a per-PoP cache (`cf-cache-status: HIT` even
-on `max-age=0, must-revalidate` HTML), and without the purge some PoPs serve the
-previous deploy for tens of minutes (observed 2026-08-17). The script uses
-`CLOUDFLARE_API_TOKEN` or `CLOUDFLARE_API_KEY` + `CLOUDFLARE_EMAIL`; it warns
-and exits successfully if credentials are missing or the purge fails.
+The local deploy command, `bun run deploy`, runs `wrangler deploy` followed
+by a full-zone cache purge (`scripts/purge-cache.ts`). The Workers assets
+platform serves HTML from a per-PoP cache (`cf-cache-status: HIT` even on
+`max-age=0, must-revalidate` HTML), and without the purge some PoPs serve the
+previous deploy for tens of minutes (observed 2026-08-17). The zone purge uses
+`CLOUDFLARE_API_TOKEN` or `CLOUDFLARE_API_KEY` + `CLOUDFLARE_EMAIL`. If
+credentials are missing or the purge fails, the command exits nonzero after
+Wrangler has published.
 
 Pushing to main starts `.forgejo/workflows/deploy.yml` (Forgejo Actions).
 The house and prose-tells gates and the build + test gate must pass before
-`wrangler-action` deploys. On main or manual dispatch, the deploy step is
-followed by the same zone purge script, then a separate
-`purge-cloudflare-cache` job requests a purge for `erfi.dev` after
-`build-and-deploy` succeeds. The host purge command checks neither HTTP
-errors nor the API response's success field. A green workflow alone does not
-confirm either purge; check the published content. There is no separate
-release step. Use the manual command when CI is bypassed or broken. PRs get
-the gates only.
+`wrangler-action` deploys. On main or manual dispatch, the separate
+`purge-cloudflare-cache` job runs after `build-and-deploy` succeeds and purges
+only the `erfi.dev` hostname by default. To also request a full-zone purge,
+enable `purge_zone` on manual dispatch. The hostname purge still runs if the
+zone purge fails. If either purge fails, the purge job fails and
+`build-and-deploy` remains successful.
+
+Both purge modes require a successful HTTP status and a Cloudflare response
+with `success: true` and no errors. Check the published content at its normal
+URL to verify what the edge serves; purge acceptance alone does not confirm
+propagation. There is no separate release step. Use the local command when CI
+is bypassed or broken. PRs get the gates only.
 
 ## Pipeline facts (load-bearing)
 
