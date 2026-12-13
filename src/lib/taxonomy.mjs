@@ -188,6 +188,11 @@ function entry(d) {
   return { slug: d.id, badge: BADGE[d.type] };
 }
 
+// Astro's redirect router discards empty path segments, including a trailing slash.
+function routeIdentity(pathname) {
+  return `/${pathname.split("/").filter(Boolean).join("/")}`;
+}
+
 /**
  * Build the Astro `redirects` map from `aliases:` frontmatter, so renaming or
  * moving a doc is a frontmatter change on the doc itself rather than a config
@@ -196,13 +201,19 @@ function entry(d) {
  */
 export function buildRedirects() {
   const docs = collectDocMeta();
-  const live = new Set(docs.map((d) => `/${d.id}`));
+  const live = new Set(["/", ...docs.map((d) => routeIdentity(d.id))]);
+  const claimed = new Map();
   const out = {};
   for (const d of docs) {
     for (const alias of d.aliases) {
       if (!alias.startsWith("/")) throw new Error(`${d.id}: alias "${alias}" must start with /`);
-      if (live.has(alias)) throw new Error(`${d.id}: alias "${alias}" collides with a live doc`);
-      if (out[alias]) throw new Error(`${d.id}: alias "${alias}" is already claimed by ${out[alias]}`);
+      const route = routeIdentity(alias);
+      if (live.has(route)) throw new Error(`${d.id}: alias "${alias}" collides with a live doc at "${route}"`);
+      const previous = claimed.get(route);
+      if (previous !== undefined) {
+        throw new Error(`${d.id}: alias "${alias}" is already claimed by ${out[previous]} (alias "${previous}")`);
+      }
+      claimed.set(route, alias);
       out[alias] = `/${d.id}`;
     }
   }
