@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { inspectBuiltDocs, fixtureDoc } from "./lib/corpus";
+import { inspectBuiltDocs } from "./lib/corpus";
 import { parseMdx } from "./lib/mdx";
 
 const docs = [
@@ -163,24 +163,29 @@ test("only declared redirects to the expected target are exempt from the count",
   });
 });
 
-test("a quoted slug override routes the doc where the Astro build emitted it", () => {
-  // Fixture mini-corpus shaped like Astro build output: frontmatter parsed
-  // as real YAML, so the quoted slug value is the route string itself, and
-  // the route derives through the taxonomy's own slug rules.
-  const quoted = fixtureDoc(
-    "reference/quoted.mdx",
-    '---\ntitle: Quoted\nslug: "reference/quoted"\n---\nQuoted text.',
-  );
-  writePage("reference/quoted/index.html");
+test("the Astro build gate reads quoted slugs and commented draft flags from source", () => {
+  // Use the same parsed-doc input as the corpus build gate, including a
+  // route override that differs from the source filename.
+  const corpus = [
+    parseMdx("reference/source.mdx", '---\ntitle: Published\nslug: "reference/published"\n---\nPublished text.'),
+    parseMdx("reference/hidden.mdx", '---\ntitle: Hidden\nslug: "reference/not-published"\ndraft: true # unpublished\n---\nDraft text.'),
+  ];
+  writePage("reference/published/index.html");
 
-  expect(inspectBuiltDocs([quoted], dist, redirects)).toMatchObject({
+  expect(inspectBuiltDocs(corpus, dist, redirects)).toMatchObject({
     total: 3,
     expected: 1,
     actual: 1,
     missing: [],
     publishedDrafts: [],
-    missingAliases: [],
-    collisions: [],
+  });
+
+  writePage("reference/not-published/index.html");
+  expect(inspectBuiltDocs(corpus, dist, redirects)).toMatchObject({
+    expected: 1,
+    actual: 2,
+    missing: [],
+    publishedDrafts: ["reference/hidden.mdx"],
   });
 });
 
@@ -214,6 +219,12 @@ test("a redirect to an untrusted origin is never a same-origin target", () => {
     missing: [],
     missingAliases: ["/reference/old/"],
   });
+});
+
+test("a backslash authority separator does not match a local route", () => {
+  writePage("guides/published/index.html");
+  writePage("reference/old/index.html", redirectHtml("/reference/old/", "/\\guides/published"));
+  expect(inspect()).toMatchObject({ missingAliases: ["/reference/old/"] });
 });
 
 test("an encoded path separator does not make two routes equivalent", () => {
