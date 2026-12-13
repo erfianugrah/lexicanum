@@ -86,17 +86,22 @@ aliases:                  # optional: old published URLs, emitted as redirects
 | `bun run verify:docs:links` | Opt-in external-link reachability check      |
 | `bun run deploy`         | Deploy via Wrangler, then request a zone cache purge |
 
-A cache purge can fail after the site has been published. In Forgejo, the
-`build-and-deploy` job reports publication and the dependent
-`purge-cloudflare-cache` job reports the zone and host purge results. The host
-purge still runs if the zone request fails, and either failure fails the purge
-job. For a manual deploy, `bun run deploy` exits nonzero if the purge fails or
-credentials are missing after Wrangler has published the site.
+### Deploy and cache purge
+
+This section supersedes the deployment description in `AGENTS.md`. In Forgejo,
+`build-and-deploy` reports publication. After it succeeds, the dependent
+`purge-cloudflare-cache` job requests a hostname purge for `erfi.dev`.
+To purge the entire zone as well, enable `purge_zone` when manually dispatching
+Build and Deploy. The host purge still runs if the requested zone purge fails.
+Either purge failure fails the purge job without changing the publication result.
+
+For a local deploy, `bun run deploy` runs the zone purge after Wrangler publishes
+and exits nonzero if the purge fails or credentials are missing.
 
 The script reports acceptance only after a successful HTTP (Hypertext Transfer
-Protocol) status and a Cloudflare response with `success: true`. Check the
-published content at its normal URL (Uniform Resource Locator) to confirm what
-the edge serves; purge acceptance alone does not confirm propagation.
+Protocol) status and a Cloudflare response with `success: true` and no errors.
+Check the published content at its normal URL (Uniform Resource Locator) to
+confirm what the edge serves; purge acceptance alone does not confirm propagation.
 
 ## Resources
 

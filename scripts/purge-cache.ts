@@ -41,13 +41,16 @@ export async function runPurge(
     }
     if (!res.ok) throw new PurgeError(`${operation}: HTTP ${res.status}`);
 
-    let body: { success?: unknown; result?: unknown } | null;
+    let body: { success?: unknown; errors?: unknown; result?: unknown } | null;
     try {
       body = await res.json() as typeof body;
     } catch {
       throw new PurgeError(`${operation}: invalid JSON`);
     }
-    if (body?.success !== true) throw new PurgeError(`${operation}: Cloudflare rejected the request`);
+    const errors = body?.errors;
+    if (body?.success !== true || (errors !== undefined && (!Array.isArray(errors) || errors.length > 0))) {
+      throw new PurgeError(`${operation}: Cloudflare rejected the request`);
+    }
     return body.result;
   }
 

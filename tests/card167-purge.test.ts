@@ -31,6 +31,8 @@ const zoneFound = () => Response.json({ success: true, result: [{ id: zoneId }] 
 test.each([
   ["HTTP failure even if the response claims success", () => Response.json({ success: true }, { status: 403, statusText: "fixture-token" }), "HTTP 403"],
   ["API rejection on HTTP 200", () => Response.json({ success: false, errors: [{ message: "fixture-token" }] }), "Cloudflare rejected"],
+  ["nonempty errors on HTTP 200 with success:true", () => Response.json({ success: true, errors: [{ message: "fixture-token" }] }), "Cloudflare rejected"],
+  ["malformed errors field", () => Response.json({ success: true, errors: "fixture-token" }), "Cloudflare rejected"],
   ["invalid JSON", () => new Response("fixture-token"), "invalid JSON"],
   ["missing API success flag", () => Response.json({}), "Cloudflare rejected"],
   ["network failure", () => new Error("fixture-token"), "request failed"],
@@ -46,7 +48,7 @@ test.each([
 });
 
 test("accepted host purge sends only the existing host scope", async () => {
-  const { status, requests, logs, errors } = await attempt(["--host"], hostEnv, accepted());
+  const { status, requests, logs, errors } = await attempt(["--host"], hostEnv, Response.json({ success: true, errors: [] }));
   expect(status).toBe(0);
   expect(errors).toEqual([]);
   expect(requests).toHaveLength(1);
@@ -99,7 +101,8 @@ test.each([
 });
 
 test("Forgejo reports both purge results in a job separate from publication", () => {
-  const { jobs } = parse(readFileSync(new URL("../.forgejo/workflows/deploy.yml", import.meta.url), "utf8"));
+  const { on, jobs } = parse(readFileSync(new URL("../.forgejo/workflows/deploy.yml", import.meta.url), "utf8"));
+  expect(on.workflow_dispatch?.inputs?.purge_zone).toMatchObject({ type: "boolean", default: false });
   const commands = jobs["build-and-deploy"].steps.map((step: { run?: string }) => step.run ?? "");
   expect(commands.join("\n")).not.toContain("scripts/purge-cache.ts");
 
@@ -110,7 +113,10 @@ test("Forgejo reports both purge results in a job separate from publication", ()
   const zone = steps.find((step) => step.run === "bun scripts/purge-cache.ts");
   const host = steps.find((step) => step.run === "bun scripts/purge-cache.ts --host");
   expect(zone).toBeDefined();
+  expect(zone?.if).toBe("github.event_name == 'workflow_dispatch' && inputs.purge_zone == true");
   expect(host).toBeDefined();
+  expect(steps.indexOf(host!)).toBeGreaterThan(steps.indexOf(zone!));
   expect(host?.if).toContain(`failure() && steps.${zone?.id}.outcome == 'failure'`);
+  expect(host?.if).toMatch(/^success\(\) \|\| /);
   for (const item of [purge, zone, host]) expect(item["continue-on-error"]).not.toBe(true);
 });
