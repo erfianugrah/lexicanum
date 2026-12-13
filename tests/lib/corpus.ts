@@ -8,6 +8,8 @@
  */
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, sep } from "node:path";
+import { slug as githubSlug } from "github-slugger";
+import { routeIdentity } from "../../src/lib/taxonomy.mjs";
 import { parseMdx, type Doc } from "./mdx";
 
 export const ROOT = new URL("../..", import.meta.url).pathname;
@@ -79,6 +81,42 @@ export function builtPath(slugOrDocPath: string, dist = DIST): string {
 // string in a page's prose, code or comments does not identify a redirect.
 const redirectHeader = /^<!doctype html>\s*<title>Redirecting to: ([^<]+)<\/title>\s*<meta http-equiv="refresh" content="\d+;url=\1">\s*<meta name="robots" content="noindex">/;
 
+/**
+ * The built route a doc occupies, with the same rules the site build uses:
+ * the Astro default ID slugifies each path segment (a source named
+ * "Upper Case" builds at "upper-case"), a frontmatter `slug` overrides it,
+ * and a trailing /index is stripped. Normalised through routeIdentity so
+ * Unicode spellings compare equal.
+ */
+function docRoute(doc: Doc): string {
+  const id = doc.path.replace(/\.(mdx|md)$/, "");
+  const slug = doc.frontmatter.slug
+    ? String(doc.frontmatter.slug)
+    : id.split("/").map((part) => githubSlug(part)).join("/");
+  return routeIdentity(slug === "index" ? "" : slug.replace(/\/index$/, ""));
+}
+
+/** A built page's route: the homepage is "/", a doc page is its directory. */
+function artifactRoute(path: string): string {
+  return path === "index.html" ? "/" : routeIdentity(path.replace(/index\.html$/, ""));
+}
+
+/**
+ * Two redirect destinations are the same when they are URL-equivalent: a
+ * built page may percent-encode a Unicode target, so decode before the
+ * routeIdentity comparison both sides go through.
+ */
+function sameTarget(a: string, b: string): boolean {
+  const decode = (value: string) => {
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  };
+  return routeIdentity(decode(a)) === routeIdentity(decode(b));
+}
+
 /** Compare production pages with published docs and declared redirects. */
 export function inspectBuiltDocs(
   docs: readonly Doc[],
@@ -86,26 +124,27 @@ export function inspectBuiltDocs(
   redirects: Readonly<Record<string, string>> = {},
 ) {
   const artifacts = new Map(builtPages(dist).map((path) => [
-    path, redirectHeader.exec(readFileSync(join(dist, path), "utf8"))?.[1],
+    artifactRoute(path), redirectHeader.exec(readFileSync(join(dist, path), "utf8"))?.[1],
   ]));
   const validAliases = new Set<string>();
   const missingAliases: string[] = [];
   for (const [alias, target] of Object.entries(redirects)) {
-    const path = join(alias.slice(1), "index.html");
-    if (artifacts.get(path) === target) validAliases.add(path);
+    const route = routeIdentity(alias);
+    const built = artifacts.get(route);
+    if (built !== undefined && sameTarget(built, target)) validAliases.add(route);
     else missingAliases.push(alias);
   }
 
   const missing: string[] = [];
   const publishedDrafts: string[] = [];
   for (const doc of docs) {
-    const path = builtPath(doc.path, "");
-    const hasPage = artifacts.has(path) && artifacts.get(path) === undefined;
+    const route = docRoute(doc);
+    const hasPage = artifacts.has(route) && artifacts.get(route) === undefined;
     if (doc.isDraft && hasPage) publishedDrafts.push(doc.path);
     if (!doc.isDraft && !hasPage) missing.push(doc.path);
   }
   const expected = docs.filter((doc) => !doc.isDraft).length;
-  const actual = [...artifacts.keys()].filter((p) => p !== "index.html" && !validAliases.has(p)).length;
+  const actual = [...artifacts.keys()].filter((p) => p !== "/" && !validAliases.has(p)).length;
   return { total: artifacts.size, expected, actual, missing, publishedDrafts, missingAliases };
 }
 
