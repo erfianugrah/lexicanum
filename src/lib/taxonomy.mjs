@@ -23,7 +23,8 @@
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { join } from "node:path";
+import { join, posix } from "node:path";
+import { slug as githubSlug } from "github-slugger";
 import { parse } from "yaml";
 
 export const TAXONOMY = [
@@ -154,8 +155,13 @@ export function collectDocMeta() {
           `${id}: category "${data.category}" requires a group (${category.groups.map((g) => g.id).join(", ")})`,
         );
       }
+      // Match the Astro glob loader's default ID and frontmatter override.
+      const slug = data.slug
+        ? String(data.slug)
+        : id.split("/").map((part) => githubSlug(part)).join("/").replace(/\/index$/, "");
       docs.push({
         id,
+        slug,
         title: data.title,
         type: dir,
         category: data.category,
@@ -185,12 +191,17 @@ const BADGE = {
 };
 
 function entry(d) {
-  return { slug: d.id, badge: BADGE[d.type] };
+  return { slug: d.slug === "index" ? "" : d.slug, badge: BADGE[d.type] };
 }
 
-// Astro's redirect router discards empty path segments, including a trailing slash.
+// Compare static directory routes after folding slashes, dot segments and Unicode.
 function routeIdentity(pathname) {
-  return `/${pathname.split("/").filter(Boolean).join("/")}`;
+  return posix.normalize(`/${pathname}`).replace(/\/$/, "").normalize() || "/";
+}
+
+// Starlight also strips a final /index from an explicit collection slug.
+function docRoute(slug) {
+  return routeIdentity(slug === "index" ? "" : slug.replace(/\/index$/, ""));
 }
 
 /**
@@ -200,21 +211,24 @@ function routeIdentity(pathname) {
  * a redirect shadowing a real page would otherwise win silently.
  */
 export function buildRedirects() {
-  const docs = collectDocMeta();
-  const live = new Set(["/", ...docs.map((d) => routeIdentity(d.id))]);
+  const docs = collectDocMeta().map((d) => ({ ...d, route: docRoute(d.slug) }));
+  const live = new Set(["/", ...docs.map((d) => d.route)]);
   const claimed = new Map();
   const out = {};
   for (const d of docs) {
     for (const alias of d.aliases) {
       if (!alias.startsWith("/")) throw new Error(`${d.id}: alias "${alias}" must start with /`);
+      if (alias.startsWith("//") || /[\\%?#\[\]\x00-\x1f\x7f]/.test(alias)) {
+        throw new Error(`${d.id}: alias "${alias}" must be a literal site path (no route parameters, escapes, query or fragment)`);
+      }
       const route = routeIdentity(alias);
       if (live.has(route)) throw new Error(`${d.id}: alias "${alias}" collides with a live doc at "${route}"`);
       const previous = claimed.get(route);
       if (previous !== undefined) {
-        throw new Error(`${d.id}: alias "${alias}" is already claimed by ${out[previous]} (alias "${previous}")`);
+        throw new Error(`${d.id}: alias "${alias}" is already claimed by ${out[previous]} (alias "${previous}", route "${route}")`);
       }
       claimed.set(route, alias);
-      out[alias] = `/${d.id}`;
+      out[alias] = d.route;
     }
   }
   return out;
