@@ -75,21 +75,38 @@ export function builtPath(slugOrDocPath: string, dist = DIST): string {
   return join(dist, `${slugOrDocPath.replace(/\.(mdx|md)$/, "")}/index.html`);
 }
 
-/** Compare production pages with the source corpus, including draft path checks. */
-export function inspectBuiltDocs(docs: readonly Doc[], dist = DIST) {
-  const built = builtPages(dist);
-  const actual = built.filter((p) =>
-    p !== "index.html" && !readFileSync(join(dist, p), "utf8").includes('http-equiv="refresh"'),
-  ).length;
+// Match the static Astro redirect header at the start of the artifact. A refresh
+// string in a page's prose, code or comments does not identify a redirect.
+const redirectHeader = /^<!doctype html>\s*<title>Redirecting to: ([^<]+)<\/title>\s*<meta http-equiv="refresh" content="\d+;url=\1">\s*<meta name="robots" content="noindex">/;
+
+/** Compare production pages with published docs and declared redirects. */
+export function inspectBuiltDocs(
+  docs: readonly Doc[],
+  dist = DIST,
+  redirects: Readonly<Record<string, string>> = {},
+) {
+  const artifacts = new Map(builtPages(dist).map((path) => [
+    path, redirectHeader.exec(readFileSync(join(dist, path), "utf8"))?.[1],
+  ]));
+  const validAliases = new Set<string>();
+  const missingAliases: string[] = [];
+  for (const [alias, target] of Object.entries(redirects)) {
+    const path = join(alias.slice(1), "index.html");
+    if (artifacts.get(path) === target) validAliases.add(path);
+    else missingAliases.push(alias);
+  }
+
   const missing: string[] = [];
   const publishedDrafts: string[] = [];
   for (const doc of docs) {
-    const exists = existsSync(builtPath(doc.path, dist));
-    if (doc.isDraft && exists) publishedDrafts.push(doc.path);
-    if (!doc.isDraft && !exists) missing.push(doc.path);
+    const path = builtPath(doc.path, "");
+    const hasPage = artifacts.has(path) && artifacts.get(path) === undefined;
+    if (doc.isDraft && hasPage) publishedDrafts.push(doc.path);
+    if (!doc.isDraft && !hasPage) missing.push(doc.path);
   }
   const expected = docs.filter((doc) => !doc.isDraft).length;
-  return { total: built.length, expected, actual, missing, publishedDrafts };
+  const actual = [...artifacts.keys()].filter((p) => p !== "index.html" && !validAliases.has(p)).length;
+  return { total: artifacts.size, expected, actual, missing, publishedDrafts, missingAliases };
 }
 
 /**

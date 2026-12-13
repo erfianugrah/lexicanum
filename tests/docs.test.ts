@@ -264,7 +264,7 @@ describe.skipIf(!CHECK_BUILT)("built output", () => {
 
   let coverage: ReturnType<typeof inspectBuiltDocs>;
   beforeAll(() => {
-    coverage = inspectBuiltDocs(docs);
+    coverage = inspectBuiltDocs(docs, DIST, buildRedirects());
   });
 
   test("every non-draft doc produced a page", () => {
@@ -283,13 +283,8 @@ describe.skipIf(!CHECK_BUILT)("built output", () => {
   });
 
   test("every declared alias produced a redirect stub", () => {
-    // The page-count check balances if a stub vanishes (one fewer page, one
-    // fewer stub), so a dropped redirect would pass silently and 404 the old
-    // URL. Assert each alias exists in dist directly.
-    const missing = Object.keys(buildRedirects()).filter(
-      (alias) => !existsSync(join(DIST, alias.slice(1), "index.html")),
-    );
-    expect(missing).toEqual([]);
+    // The page count can still balance when an alias is missing.
+    expect(coverage.missingAliases).toEqual([]);
   });
 
   test("the og card is generated at build time", () => {
