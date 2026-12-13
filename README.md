@@ -13,6 +13,8 @@ convention, house style). Read it before adding or editing docs.
 
 ```
 .
+├── docs/                    # Project research and plans, outside the site corpus
+├── public/                  # Static assets copied into the build
 ├── scripts/
 │   ├── new-doc.ts           # `bun run new` doc scaffolder
 │   ├── purge-cache.ts       # post-deploy Cloudflare zone cache purge
@@ -24,14 +26,17 @@ convention, house style). Read it before adding or editing docs.
 │   │   └── docs/
 │   │       ├── guides/      # Task-sequenced how-tos (Diataxis how-to)
 │   │       └── reference/   # Explanation-led architecture docs
-│   ├── components/          # TopicCards.astro (homepage card grids), etc.
+│   ├── components/
+│   │   ├── TopicCards.astro # Homepage card grids
+│   │   └── house/           # House components used by the site
 │   ├── lib/
 │   │   └── taxonomy.mjs     # TAXONOMY table + sidebar/redirect generators
 │   ├── content.config.ts    # docs collection + taxonomy frontmatter schema
 │   └── styles/custom.css
 ├── tests/                   # Doc checks + script unit tests; run inside `bun run build`
 ├── astro.config.mjs
-└── package.json
+├── package.json
+└── wrangler.jsonc           # Cloudflare Workers static-asset deployment
 ```
 
 ## Navigation is frontmatter-driven
