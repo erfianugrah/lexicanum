@@ -7,10 +7,10 @@ The local deploy command, `bun run deploy`, runs `wrangler deploy` followed
 by a full-zone cache purge (`scripts/purge-cache.ts`). The Workers assets
 platform serves HTML from a per-PoP cache (`cf-cache-status: HIT` even on
 `max-age=0, must-revalidate` HTML), and without the purge some PoPs serve the
-previous deploy for tens of minutes (observed 2026-08-17). The zone purge uses
-`CLOUDFLARE_API_TOKEN` or `CLOUDFLARE_API_KEY` + `CLOUDFLARE_EMAIL`. If
-credentials are missing or the purge fails, the command exits nonzero after
-Wrangler has published.
+previous deploy for tens of minutes (observed 2026-08-17). If credentials are
+missing or the purge fails, the command exits nonzero after Wrangler has
+published. See [Deploy and cache purge](README.md#deploy-and-cache-purge) for
+purge script environment variables.
 
 Pushing to main starts `.forgejo/workflows/deploy.yml` (Forgejo Actions).
 The house and prose-tells gates and the build + test gate must pass before
@@ -133,19 +133,26 @@ is bypassed or broken. PRs get the gates only.
 - `src/styles/custom.css` holds site-specific rules only (layout widths,
   diagrams, print, references); it styles `.footnotes` dense (small type,
   tight leading).
-- Navigation is frontmatter-driven. Each doc declares `category:` (required;
-  one of the providers in `TAXONOMY` in `src/lib/taxonomy.mjs`), `group:`
-  (required when the category has subcategories), and optional
-  `featured: true` + `blurb:` (homepage card) and `aliases:` (old published
-  URLs, emitted as redirects). To move a doc, rename the file, update internal
-  links and add its old published URL here. The sidebar and redirects are generated
-  at config-load (`src/lib/taxonomy.mjs`); `src/components/TopicCards.astro`
-  builds the homepage card grids from the docs collection when the homepage
-  renders. The `docsSchema` enums derive from `TAXONOMY`, so a category edit
-  is `TAXONOMY`-only. The generator rejects exact duplicate aliases; use
-  distinct routes, including when paths differ only by a trailing slash.
-  Use `bun run new` for starter frontmatter and headings, then check the
-  frontmatter parses and follow the section layout below.
+- Navigation is frontmatter-driven. Each published doc declares a `category:`
+  from `TAXONOMY` in `src/lib/taxonomy.mjs` and a `group:` if the category
+  defines groups. Optional fields include `featured: true` and `blurb:`
+  (homepage card) and `aliases:` (old published routes). Drafts do not need a
+  category and their aliases are ignored. The sidebar and redirects are
+  generated at config-load (`src/lib/taxonomy.mjs`);
+  `src/components/TopicCards.astro` builds the homepage card grids from the
+  docs collection when the homepage renders. The `docsSchema` enums derive
+  from `TAXONOMY`, so a category edit is `TAXONOMY`-only.
+  To move a doc, rename the file, update internal links and add its old path
+  to `aliases:`. Each alias redirects to that published doc's canonical route,
+  including when the doc sets `slug:`. Use literal root-relative paths with a
+  single leading `/`. Route parameters, backslashes, percent escapes, queries,
+  fragments and control characters are rejected. The generator rejects
+  collisions with `/`, any published doc route (including the alias's own
+  destination), or another alias. It compares routes after normalising repeated
+  and trailing slashes, dot segments and Unicode.
+  Use `bun run new` for starter frontmatter and headings. It quotes the title
+  and description as YAML strings and omits `draft: true`; add it explicitly
+  to withhold the doc from publication. Follow the section layout below.
   Sidebar entries carry a Guide/Reference badge stamped from the folder.
   Order within a group is guides first, then optional `sidebar.order`, then
   title. The sidebar and redirects are computed at server start. A watcher
@@ -555,13 +562,17 @@ schedule or by opt-in. Check the output for:
   `src/types/hpcc-wasm-graphviz.d.ts` stands in for types the `@hpcc-js/wasm`
   package references but does not install.
 - The built-page checks pass. `tests/docs.test.ts` requires a page for each
-  non-draft doc, rejects pages at draft paths, and checks each declared alias
-  for a redirect stub to its configured target. An alias can occupy a draft
-  path. The aggregate check excludes the homepage and matching alias stubs
-  and compares the remaining `index.html` files with the non-draft source count.
-  The comparison counts physical artifacts without deduplication: two files
-  that normalise to one canonical route surface as a collision, not a folded
-  page.
+  non-draft doc and checks each published alias for a redirect stub to its
+  configured target. The draft-page check fails only if a draft route has
+  a real HTML page; a valid redirect for a published alias can occupy that
+  route. The aggregate check excludes the homepage and matching alias stubs
+  and compares the
+  remaining `index.html` files with the non-draft source count. The comparison
+  counts physical artifacts without deduplication: two files that normalise
+  to one canonical route surface as a collision, not a folded page. Redirect
+  generation and these built-route checks honour custom `slug:` values. The
+  separate source link and sidebar coverage tests still derive their expected
+  paths from filenames.
   The count used to be maintained by hand: it read "37 docs plus two redirect
   stubs" when the corpus was 36 docs and three stubs, and only summed correctly
   by accident.
