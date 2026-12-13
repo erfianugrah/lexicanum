@@ -84,7 +84,19 @@ aliases:                  # optional: old published URLs, emitted as redirects
 | `bun run build`          | Test the corpus, build to `./dist/`, re-test the built output |
 | `bun test`               | Run the doc checks without building             |
 | `bun run verify:docs:links` | Opt-in external-link reachability check      |
-| `bun run deploy`         | Deploy via Wrangler, then attempt a zone cache purge when credentials are present |
+| `bun run deploy`         | Deploy via Wrangler, then request a zone cache purge |
+
+A cache purge can fail after the site has been published. In Forgejo, the
+`build-and-deploy` job reports publication and the dependent
+`purge-cloudflare-cache` job reports the zone and host purge results. The host
+purge still runs if the zone request fails, and either failure fails the purge
+job. For a manual deploy, `bun run deploy` exits nonzero if the purge fails or
+credentials are missing after Wrangler has published the site.
+
+The script reports acceptance only after a successful HTTP (Hypertext Transfer
+Protocol) status and a Cloudflare response with `success: true`. Check the
+published content at its normal URL (Uniform Resource Locator) to confirm what
+the edge serves; purge acceptance alone does not confirm propagation.
 
 ## Resources
 
