@@ -1,6 +1,6 @@
 ---
 title: GPU voltage-frequency curve control without Afterburner
-description: vfctl - a Go CLI that reads and writes NVIDIA VF curves via NVAPI, with P-states 2.0 memory and power controls, automatic back-off after a driver crash, and motherboard fan curves. Also driver installs with DDU and NVCleanstall, what they reset, and what sensor polling costs an 8 kHz mouse.
+description: vfctl - a Go CLI that reads and writes NVIDIA VF curves via NVAPI, with P-states 2.0 memory offsets and power policy controls, automatic back-off after a driver crash, and motherboard fan curves. Also driver installs with DDU and NVCleanstall, what they reset, and what sensor polling costs an 8 kHz mouse.
 author: "Erfi Anugrah"
 category: workstations
 group: performance
@@ -16,7 +16,7 @@ Curve struct layouts are from the PenguinBurner reverse-engineering effort[^peng
 ## TL;DR
 
 - Curve write, telemetry, persistence and automated stability search in one static binary, replacing Afterburner for undervolting.
-- Since v0.6 vfctl also sets the memory offset and the power limit through P-states 2.0 (`pstates`, `mem`, `selftest-mem`, `power`). On the 5090 any P-states 2.0 write zeroes the VF (voltage-frequency) curve, so `mem` saves the curve first and restores and re-verifies it after.
+- Since v0.6 vfctl also sets the memory offset through P-states 2.0 (`pstates`, `mem`, `selftest-mem`) and the power limit through NVAPI power policies (`power`). On the 5090 a P-states 2.0 memory write zeroes the VF (voltage-frequency) curve, so `mem` saves it first, then restores and verifies it.
 - Writes are read-modify-write via `ClkVfPointsSetControl`, confirmed by selftest on the card.
 - Telemetry covers clock, voltage, utilisation, temperature and live power draw, logged as CSV (comma-separated values) with a voltage histogram summary.
 - `live --chart` and `live --svg` plot stock vs applied curve with the current operating point.
@@ -31,7 +31,7 @@ Curve struct layouts are from the PenguinBurner reverse-engineering effort[^peng
 | Job | Command | What it replaces |
 | --- | --- | --- |
 | Undervolting a card, with every write read back before it is trusted | `set` to write the curve, `persist` to install the logon task, `hold` to re-apply it when the driver reloads | Afterburner's curve editor, whose notch artifacts at selection boundaries, temperature-stale baselines and whole-curve shifts[^afterburner] this was built to escape; a logon-only `set` also cannot see a driver reinstall |
-| Memory offset or power limit on P-states 2.0 | `pstates` for the table, `mem` for the P0 memory delta, `selftest-mem` for the write path, `power` for the policy limit | Afterburner's memory slider and power limit controls, with VF curve writes kept separate |
+| Memory offset or power limit | `pstates` for the P-states 2.0 table, `mem` for the P0 memory delta, `selftest-mem` for the memory write path, `power` for the policy limit | Afterburner's memory slider and power limit controls, with VF curve writes kept separate |
 | Fan curves that run with no software in the loop | `hold` writes the fitted curves into the NCT6799D at logon and re-reads them on its safety check; `vfctl fan restore` undoes it | FanControl, whose once-a-second sensor polling cost an 8 kHz mouse 54 missed polls a minute, most of it the NVAPI GPU temperature read |
 | A curve that gets safer by itself after a crash | `undervolt.fallbacks` in the profile, `vfctl backoff` to see or reset the step | editing the profile by hand after each driver reset |
 | The encoder session limit back after a driver install | `vfctl nvenc patch`, or `after_driver_install` in the profile | rerunning a patch script by hand |
@@ -47,7 +47,7 @@ Curve struct layouts are from the PenguinBurner reverse-engineering effort[^peng
 | `internal/testloop` | TDR-loop logic: Classify, StepFreq, ParseTDRCount | 100% coverage |
 | `internal/profile` | Afterburner .cfg INI (initialization file) read/write | legacy import path |
 | `internal/task` | Task Scheduler XML (Extensible Markup Language) for `persist` | no 72h limit, logon trigger repeats every 5 minutes |
-| `internal/nvapi` | nvapi64.dll syscall layer | curve writes, P-states 2.0 (curve saved and restored around each write), telemetry reads |
+| `internal/nvapi` | nvapi64.dll syscall layer | curve writes, P-states 2.0 (curve saved and restored around memory writes), power policies, telemetry reads |
 | `internal/forensics` | heartbeat file, crash records, event-log parsing for `hold` | no NVAPI calls |
 | `internal/drvevents` | System event log subscription for `hold` | TDR (4101) and driver install (UserPnp 20003) |
 | `internal/devnotify` | Plug and Play arrival notifications for the display adapter | catches a device restart |
@@ -116,9 +116,11 @@ Only points with info-struct `type==0 && voltage_based==1` are editable core poi
 
 `ClientPowerPoliciesGetStatus` (0x70916171) is one name away from `ClientPowerTopologyGetStatus` and returns the power-limit *policy* (frozen ~100%), not live draw. The symptom is a power reading pinned at exactly 100.0 W that never moves.
 
-## Memory offset and power limit (P-states 2.0)
+## Memory offset and power limit
 
-`vfctl pstates [--json]` dumps the table. `vfctl mem [--offset MHZ|--reset]`, `vfctl selftest-mem`, and `vfctl power [--limit PCT]` use the same P-states 2.0 path.
+<a id="memory-offset-and-power-limit-p-states-20"></a>
+
+`vfctl pstates [--json]` dumps the P-states 2.0 table. `vfctl mem [--offset MHZ|--reset]` and `vfctl selftest-mem` use that interface for memory offsets. `vfctl power [--limit PCT]` uses `ClientPowerPoliciesGetInfo` for the range, `ClientPowerPoliciesSetStatus` to write the limit and `ClientPowerPoliciesGetStatus` to read it back.
 
 Measured on an RTX 5090 FE with driver 617.42 on 2026-10-28:
 
@@ -150,14 +152,13 @@ NVIDIA snaps frequencies to 15 MHz steps. A bounds guard rejects values outside 
 
 The offsets live in driver memory. A reboot clears them, and so does any driver reload - including a driver reinstall by the NVIDIA installer while the desktop is running. On 2026-10-08 an installer run reinstalled `nvlddmkm` mid-session and the card went back to the stock curve with nothing signalling the process that had set it; the original logon-only `set` task never noticed.
 
-`vfctl hold` closes that gap. It applies the curve, then checks it only when the driver may have reset it, 10 s after one of these:
+`vfctl hold` applies the curve at startup. It waits 10 s by default for the driver to settle before checking after one of these events:
 
 - a TDR in the System event log (Event 4101)
 - a driver install (Event 20003 from UserPnp, which the 2026-10-08 reinstall logged for `nvlddmkm`)
 - a Plug and Play arrival of the display adapter, which is how a GPU device restart shows up
-- an edit of the back-off state (below)
 
-A safety check every 15 minutes covers anything those miss and is skipped while a fullscreen game is in front. The first version polled every 15 s, then every 30 s; seven days of its log showed the poll catching drift once, 30 s after startup, so v0.3.0 moved to events. Each check opens a fresh NVAPI session, compares the offsets with what `hold` last wrote, and re-applies on drift.
+An edit to the back-off state wakes `hold` via a folder change notification, with no driver-settling delay. If the folder watch cannot start, the edit takes effect at the next check. A safety check every 15 minutes covers anything the events miss and is skipped while a fullscreen game is in front. The first version polled every 15 s, then every 30 s; seven days of its log showed the poll catching drift once, 30 s after startup, so v0.3.0 moved to events. Each check opens a fresh NVAPI session, compares the offsets with what `hold` last wrote, and re-applies on drift.
 
 The device restart case needed its own signal. `pnputil /restart-device`, which IRQ (interrupt request) affinity tools use to apply a pin, reloads the driver and zeroes the curve, and on this box it logs nothing in the System or Kernel-PnP (Plug and Play) logs. Since v0.6.2 `hold` registers for the arrival itself (`CM_Register_Notification`): measured, the arrival reached `hold` 1 s after the restart and the curve was back 11 s later. The notification callback receives 32-bit arguments in 64-bit slots, and using the event size unmasked is the prime suspect for an access violation that killed one test build. After one restart the device is left pending a reboot, so a second restart fails while `pnputil` still exits 0.
 
@@ -198,7 +199,7 @@ digraph {
 
 The curve steps keep the memory offset, and only the stock step drops it. If the memory offset is what crashes the driver, the ladder walks all the way down and settles on stock, which looks like an undervolt fault.
 
-The steps were exercised on the card by hand with `backoff step` and `backoff reset`. A real TDR has not yet gone through this path.
+The bench check recorded on 2026-12-08 exercised the steps on the card by hand with `backoff step` and `backoff reset`. It did not exercise a real TDR.
 
 ### Crash forensics
 
@@ -210,7 +211,8 @@ FanControl reads every enabled sensor through LibreHardwareMonitor once a second
 
 How it works:
 
-- Chip access goes through PawnIO[^pawnio], the signed kernel driver FanControl and LibreHardwareMonitor already install, using its signed `LpcIO` module[^pawnio-lpcio] embedded in vfctl. Every transaction holds the shared `Global\Access_ISABUS.HTP.Method` mutex those tools use, and vfctl refuses to touch the chip while FanControl runs.
+- Chip access goes through PawnIO[^pawnio], the signed kernel driver FanControl and LibreHardwareMonitor already install, using its signed `LpcIO` module[^pawnio-lpcio] embedded in vfctl. Every transaction holds the shared `Global\Access_ISABUS.HTP.Method` mutex those tools use.
+- `fan probe` and `fan apply` (including `--dry-run`) refuse if they detect `FanControl.exe`. When `hold` starts with a fan profile and detects FanControl, it leaves its fan side off until restarted and still manages the GPU curve. The process check runs at fan startup, so close FanControl before starting `hold` and leave it closed. `fan dump`, `fan regs` and `fan restore` do not run that check.
 - Each FanControl curve (10-13 points) is fitted to the chip's 4 points plus a full-speed temperature. The fitter tries every 4-point subset and keeps the one with the smallest worst-case duty error: 2.2, 3.7 and 6.4 percentage points for the three curves here.
 - Before the first write vfctl saves the BIOS register values, and `vfctl fan restore` puts them back. Every write is read back. vfctl never puts a fan in manual mode, so if it dies the chip keeps running the last curve.
 - `hold` writes the curves at logon and re-reads them on its 15-minute safety check. Between checks it makes no fan-side calls, except for a channel fed from the GPU temperature (below), which this profile does not use.
