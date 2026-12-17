@@ -140,6 +140,8 @@ const practicePages: Array<[doc: string, heading: RegExp]> = [
   ["reference/supabase-platform-operation-cost", PRACTICES_HEADING],
   ["reference/supabase-read-replicas", PRACTICES_HEADING],
   ["reference/supabase-rls-policy-cost", PRACTICES_HEADING],
+  ["reference/supabase-sdk-go-and-python-3", PRACTICES_HEADING],
+  ["reference/supabase-terraform-provider", PRACTICES_HEADING],
   ["reference/supabase-wrapper-delete-scope", PRACTICES_HEADING],
 ];
 
