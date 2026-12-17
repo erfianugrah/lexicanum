@@ -1,0 +1,215 @@
+---
+title: Supabase Go SDK alpha and supabase-py 3.0 pre-releases
+description: What the Go SDK v0.1.0-alpha.9 does with GetClaims, tampered tokens and missing service clients, how supabase-py 3.0.0 pre-releases differ from 2.34 on unfiltered writes, return values, builders and http URLs, and when PostgREST accepted an expired token.
+author: Erfi Anugrah
+category: supabase
+group: auth
+---
+
+Launch Week 16 announced official Supabase software development kits (SDKs) for Go and a
+supabase-py 3.0 with a migration guide that lists silent behaviour changes
+from 2.x. This page records what those pre-releases did against a live project, for
+anyone choosing a Go client or planning a Python upgrade. Token verification
+across the SDKs is in [Supabase auth end to end](/reference/supabase-auth-end-to-end/)
+and [server auth modes](/reference/supabase-server-auth-modes/).
+
+## Provenance
+
+One module, SDK01, run through `make probe ARMS=GO01,PY01,GO02` from a Mac over
+the public internet, against a throwaway project created through
+`POST /v1/projects` in `ap-southeast-1` on a Team-plan organization (default
+compute, no add-ons). The module creates the project, applies a table with row
+level security (RLS) on and user-owned rows, runs the arms and deletes the project. Final run
+2026-12-16 23:05-23:08 UTC (Coordinated Universal Time), 10 pass and 0 fail
+([facts](https://github.com/erfianugrah/supabase-lab/blob/7512525/experiments/sdk-clients/out/2026-12-16/run-2026-12-16T23-05-38-239Z.facts.md),
+[artifact](https://github.com/erfianugrah/supabase-lab/blob/7512525/experiments/sdk-clients/out/2026-12-16/run-2026-12-16T23-05-38-239Z.json)).
+n = 1 project, one trial per probe except the 25 `GetClaims` calls and the
+expiry probes. Runs 4 and 5 of six gave the same answers.
+The record is the experiment
+[RUNLOG](https://github.com/erfianugrah/supabase-lab/blob/7512525/experiments/sdk-clients/RUNLOG.md).
+
+| Part | Version |
+|---|---|
+| Go | go1.27.5 darwin/arm64 |
+| supabase-go | v0.1.0-alpha.9 (auth alpha.8, core alpha.6, postgrest alpha.6) |
+| Python | 3.13.18, one venv per SDK version |
+| supabase-py | 2.34.1, 2.34.2, 3.0.0a3, 3.0.0a4, 3.0.0a5 |
+| httpx | 0.28.1 |
+
+The migration guide's claims are judged on 3.0.0a3 against 2.34.1. The other
+three columns show whether later releases changed an answer. Both SDKs are
+pre-releases, and a later alpha can change any row.
+
+## TL;DR
+
+- Go `GetClaims` verified an ES256 token locally: 25 calls sent 1 request in total, the JWKS (JSON Web Key Set) fetch.
+- It refused a swapped payload and a flipped signature character with `ErrInvalidSignature`, and a stripped signature, `alg: none` and `abc.def` with `ErrMalformedJWT`, all with 0 requests. An HS256 header with a garbage signature has no local result and went to `/auth/v1/user`.
+- alpha.9 has no Storage, Functions or Realtime client; a program calling them fails to build.
+- supabase-py 3.0 raises `ValueError` on an `update()` or `delete()` with no filter before any request. 2.34 sends it and the server answers 400.
+- v3 writes return `None` until `.select()` is chained, and builders no longer mutate in place.
+- PostgREST accepted an expired token up to 30 s past `exp` and refused it from 44 s, at a project `jwt_exp` of 10 s. The cause is not established, and the behaviour at the default 3600 s is not measured.
+
+## Go: GetClaims
+
+Two users were created through the Auth Admin API (application programming interface) and signed in with a password
+using the publishable key. The token was ES256 with a `kid`, lifetime 3600 s,
+role `authenticated`, `aal1`.
+
+25 `GetClaims` calls on one valid token sent 1 request in total (1 JWKS (JSON Web Key Set) fetch, 0
+`/auth/v1/user` calls). The claims returned `expires_in` 3598 s.
+
+Tampered tokens, `GetClaims` and PostgREST on the same strings:
+
+| Variant | `GetClaims` | Requests sent | PostgREST |
+|---|---|---|---|
+| payload `sub` swapped | `ErrInvalidSignature` | 0 | 401 `PGRST301` |
+| one signature character flipped (middle) | `ErrInvalidSignature` | 0 | 401 `PGRST301` |
+| signature stripped | `ErrMalformedJWT` | 0 | 401 `PGRST301` |
+| `alg: none` | `ErrMalformedJWT` | 0 | 401 `PGRST301` |
+| `abc.def` | `ErrMalformedJWT` | 0 | 401 `PGRST301` |
+| empty string | `ErrMissingJWT` | 0 | not sent |
+| HS256 header, garbage signature | no local sentinel | 1 `GET /auth/v1/user` | 401 `PGRST301` |
+| trailing bits of the signature only (control) | accepted | 0 | 200, 2 rows |
+
+The HS256 row went to the server, and Auth answered 403 `bad_jwt`. The control
+changes the string but not the decoded signature bytes, because the last base64url
+character carries padding bits only, so accepting it is not a forgery.
+PostgREST accepted it too and returned the same 2 rows.
+
+RLS through `postgrest.Collect` with `WithAccessTokenProvider`:
+
+| Caller | Result |
+|---|---|
+| user A | 200, 2 rows, both owned by A |
+| user B | 200, 1 row, owned by B |
+| user A filtering for B's rows | 200, 0 rows |
+| publishable key, no user token | 401, code `42501` |
+| secret key (control) | 200, 3 rows (A 2, B 1) |
+
+A SQL (Structured Query Language) count of the table gave 3 rows. In the Go client, `Update()` and
+`Delete()` with no filter sent the request (1 `PATCH`, 1 `DELETE`) and the
+server answered 400, code `21000`, "UPDATE/DELETE requires a WHERE clause". The
+platform role setting for `authenticator` lists `supautils, safeupdate` under
+`session_preload_libraries`; reading the refusal as safeupdate is an inference
+from that setting and the code. The table still held 3 rows. Rotation of a signing key against a cached JWKS in the
+Go client was not run, so how long `GetClaims` keeps accepting a token from a
+rotated-out key is unmeasured.
+
+## Go: Storage, Functions and Realtime
+
+`go build` of a program calling `client.Storage()`, `client.Functions()` and
+`client.Realtime()` exited 1 with `undefined` for all three. The module graph
+lists 15 public packages over 4 modules, none for storage, functions or
+realtime. The launch blog's wording is that these come in later releases.
+
+A plain `net/http` call to Storage with a user token, RLS on `storage.objects`:
+
+| Call | Result |
+|---|---|
+| owner uploads into own folder | 200 |
+| owner downloads it | 200 |
+| other user uploads into the owner's folder | 400, body `statusCode` 403, RLS violation |
+| other user downloads it | 400, body 404 `not_found` |
+| other user lists the owner's folder | 200, `[]` |
+
+Storage returns its own status inside a 400 response for these denials.
+
+## PostgREST and an expired token
+
+The project `jwt_exp` was set to 10 s (and restored to 3600 s afterwards, both
+PATCH 200). Probes ran at 3, 10, 20, 30, 45 and 70 s after sign-in, which is a
+token age past expiry of 3, 10, 20, 30, 44-45 and 69-70 s.
+
+| Verifier | Result at every probe |
+|---|---|
+| `GetClaims` (local) | `ErrExpiredJWT`, 0 requests |
+| `GetUser` (`/auth/v1/user`) | 403 `bad_jwt` |
+| PostgREST | 200 with 1 row at 3, 10, 20 and 30 s past expiry; 401 `PGRST303` "JWT expired" at 44-45 s and 69-70 s |
+
+Tokens first presented after expiry gave the same split, so a cached earlier
+verification of the same token does not explain it. Runs 4, 5 and 6 agree on the
+pattern (run 5 accepted at 29 s), and the boundary lies between 30 and 44 s.
+
+Open question. This was measured only at `jwt_exp` 10 s. Whether the window
+depends on `jwt_exp`, how long it is at the default 3600 s, and what causes it
+are not established; no mechanism was tested. A reader relying on PostgREST
+refusing a token at its `exp` should treat that as unverified.
+
+## supabase-py 3.0 against 2.34
+
+Five venvs ran the same cases. Where the guide's claim held on 3.0.0a3 against
+2.34.1:
+
+| Case | v2 (2.34.1, 2.34.2) | v3 (3.0.0a3 to a5) |
+|---|---|---|
+| `update()` or `delete()` with no filter | sends `PATCH` or `DELETE`; server answers 400 `21000`; rows 3 -> 3 | raises `ValueError` before any request; rows 3 -> 3 |
+| `.all()` | `AttributeError` | sends the unfiltered request on purpose, same 400 |
+| `insert()` and `update()` result | `Prefer: return=representation`, rows returned | `return=minimal`, `None` until `.select()` is chained |
+| a dropped `q.eq(...)` result | filter applied (`body=eq.alpha`, 1 row; the builder mutates in place) | no filter sent, 3 rows back |
+| reused base builder with two `in_` calls | accumulated (`id=in.(41)&id=in.(42)`, second result empty) | separate filters, second result `beta` |
+| bare `q.not_` before a filter | negated the next filter (`not.eq.alpha`, 2 rows) | plain `eq`, 1 row |
+| `maybe_single` on 0, 1 and 3 rows | `None`, one object, `APIError` 406 | `None`, one object, `PostgrestAPIError` `PGRST116` |
+| `maybe_single` on a 3-row write | raised, all three rows changed | raised, nothing changed |
+| non-loopback `http://` URL | accepted | `ValueError` unless `allow_insecure_http=True` |
+| `client.auth.admin` | present | absent |
+| user ids | `str` | `UUID` |
+| `list_users()` | `list` | `UserList` |
+| `sign_in_with_password` argument | dict | keyword arguments (each form raises `TypeError` on the other) |
+| `create_client(options=...)`, `supabase.lib.client_options` | imports | `TypeError`, `ModuleNotFoundError` |
+
+What counts as a filter in v3: `eq`, `in_`, `match`, `or_`, `not_.eq`, `neq` and
+`gte` each sent the request. `order` with `limit` only, `range` only and an
+embedded-resource filter only raised `ValueError`. The edge log agrees: v2
+tables used for no-filter writes show 2 refused writes each, v3 tables 0, and v3 tables
+using `.all()` 2.
+
+### Plain http and redirects
+
+The edge answered 301 to https on all five venvs (raw `httpx`, no redirect
+following). With an http project URL (Uniform Resource Locator) and the harness's own counting httpx client
+injected, every venv returned the 301 as an API error. With the SDK's default
+httpx session, 2.34.1, 2.34.2 and 3.0.0a3 followed the redirect and the query
+succeeded; 3.0.0a4 and 3.0.0a5 returned the 301 as `PostgrestAPIError`. A source
+reading by the worker says a3 keeps `apikey` and `authorization` across a
+same-host http to https redirect and a4 replaced it with a same-origin check.
+That reading is not in a retained log, and the cross-origin case was not run.
+
+### Version spread
+
+No case separated 2.34.1 from 2.34.2 or 3.0.0a4 from 3.0.0a5. a3 differed from
+a4 and a5 only in the redirect case. The claim that 2.34.2 matches 2.34.1 line
+for line is a source diff that was not retained.
+
+## Reading the numbers
+
+- Single project, single region, one trial per probe (except the 25 `GetClaims` calls and the expiry probes).
+- The first run's admin create-user call answered 500 `Database error checking email` right after the project reported healthy. It was not seen in runs 3 to 6 and the module now waits for `/auth/v1` to answer 200 first; whether the wait removed it is not known.
+- Not run: Swift, Flutter and Kotlin clients, signing-key rotation against a cached JWKS in the Go client, and the cross-origin redirect case.
+
+## What to do about it
+
+| Practice | Evidence | Module |
+|---|---|---|
+| In Go, treat `GetClaims` as a signature and expiry check that needs no round trip. | 25 calls sent 1 request, the JWKS fetch; tampered strings refused with 0 requests. | GO01 |
+| Send HS256-header tokens to the server, not to `GetClaims`. | The HS256 row has no local sentinel and went to `/auth/v1/user`, 403 `bad_jwt`. | GO01 |
+| Do not use alpha.9 where a Go client for Storage, Functions or Realtime is needed. | The three client calls fail `go build`; use `net/http`. | GO02 |
+| Read the status in the body of a Storage 400. | Denials arrived as 400 with `statusCode` 403 or 404 inside. | GO02 |
+| Rely on the database, not the client, to refuse unfiltered writes. | Go forwarded both writes and the server answered 400 `21000`. | GO01 |
+| Reassign builder results and chain `.select()` after writes when moving to supabase-py 3. | A dropped `q.eq()` result sent no filter in v3; writes returned `None`. | PY01 |
+| Use `allow_insecure_http=True` only for loopback tests, and write https project URLs. | v3 refused an `http://` URL; redirect handling differed between a3 and a4. | PY01 |
+| Do not assume PostgREST refuses a token at its `exp`. | It answered 200 up to 30 s past expiry at `jwt_exp` 10 s. The 3600 s case and the cause are not measured. | GO01 |
+
+## Modules
+
+| Module | Experiment | Test | Artifact |
+|---|---|---|---|
+| GO01 | sdk-clients | [`sdk01-go-python.ts`](https://github.com/erfianugrah/supabase-lab/blob/7512525/experiments/sdk-clients/tests/sdk01-go-python.ts) | [`run-2026-12-16T23-05-38-239Z`](https://github.com/erfianugrah/supabase-lab/blob/7512525/experiments/sdk-clients/out/2026-12-16/run-2026-12-16T23-05-38-239Z.facts.md) |
+| GO02 | sdk-clients | [`sdk01-go-python.ts`](https://github.com/erfianugrah/supabase-lab/blob/7512525/experiments/sdk-clients/tests/sdk01-go-python.ts) | [`run-2026-12-16T23-05-38-239Z`](https://github.com/erfianugrah/supabase-lab/blob/7512525/experiments/sdk-clients/out/2026-12-16/run-2026-12-16T23-05-38-239Z.facts.md) |
+| PY01 | sdk-clients | [`sdk01-go-python.ts`](https://github.com/erfianugrah/supabase-lab/blob/7512525/experiments/sdk-clients/tests/sdk01-go-python.ts) | [`run-2026-12-16T23-05-38-239Z`](https://github.com/erfianugrah/supabase-lab/blob/7512525/experiments/sdk-clients/out/2026-12-16/run-2026-12-16T23-05-38-239Z.facts.md) |
+
+GO01, GO02 and PY01 are arms of the module SDK01.
+
+## Related docs
+
+- [Supabase auth end to end](/reference/supabase-auth-end-to-end/): where `getClaims` and `getUser` sit in a request path.
+- [Supabase server auth modes](/reference/supabase-server-auth-modes/): the server-side library's credential modes.
