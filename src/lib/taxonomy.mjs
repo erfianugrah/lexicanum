@@ -55,7 +55,7 @@ export const TAXONOMY = [
   {
     id: "kubernetes",
     label: "Kubernetes",
-    blurb: "k3s on ARM64: deployment, ingress, and observability.",
+    blurb: "Talos and k3s on ARM64: cluster build, operations, ingress, login and observability.",
   },
   {
     id: "networking",

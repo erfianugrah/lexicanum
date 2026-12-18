@@ -1,0 +1,148 @@
+---
+title: Talos Linux on Turing Pi 2 with OpenTofu and Flux
+description: Build a 4-node Talos cluster on Turing RK1 modules from git - three control planes on eMMC, one worker with the data disk, nodes by OpenTofu, everything else by Flux - and the gotchas met on the way - the NFS extension, stalled flashes, DHCP pins on random MACs, API server login settings, Kubernetes upgrades and control plane replacement.
+author: "Erfi Anugrah"
+category: kubernetes
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+This guide builds a small Kubernetes cluster on a Turing Pi 2 board with four Turing RK1 compute modules (Rockchip RK3588, arm64), running Talos Linux. OpenTofu creates the nodes and the cluster, and Flux installs everything else from git. It follows a home cluster that went from empty to running in about 60 minutes on 2026-12-17, 15 of them one stalled flash. It is the Talos successor to the retired [k3s cluster on the same hardware](/guides/k3s-arm64-cluster-ops/): the BMC (baseboard management controller) and `tpi` parts of that guide still apply, the Ubuntu and k3s parts do not.
+
+Prerequisites: a Turing Pi 2 with four RK1 modules, a DHCP (Dynamic Host Configuration Protocol) server you can add reservations to, `tpi`, `talosctl`, `tofu` and `kubectl` on a workstation, and an age key for SOPS (Secrets OPerationS).
+
+## Architecture
+
+| Node | Role | Disk | Why |
+|---|---|---|---|
+| node1, node2, node4 | control plane | 31 GB eMMC only | etcd lives on the eMMC, so nothing else should write to it |
+| node3 | worker | eMMC plus a 500 GB drive | databases, NFS (Network File System) export and anything else that writes |
+
+Three control planes keep etcd quorum through the loss of one module. The control planes also run workloads, so the `node-role.kubernetes.io/control-plane` taint and the load balancer exclusion label are deleted in a `KubeNodeConfig` patch. A Layer 2 virtual IP (`Layer2VIPConfig`, example `192.0.2.20`) in front of the three API (application programming interface) servers gives kubectl one address that survives any one module.
+
+Local storage has no default class on purpose: on the control planes it would be the eMMC (embedded MultiMediaCard) etcd uses. Workloads that want local disk ask for the class by name and pin themselves to the worker.
+
+### Component versions
+
+| Component | Version |
+|---|---|
+| Talos Linux | 1.15.0-rc.0 |
+| Kubernetes | 1.37.4, then 1.38.0 |
+| `siderolabs/talos` OpenTofu provider | 0.12.0 |
+| Board overlay | `turingrk1` from `siderolabs/sbc-rockchip` |
+
+## Step 1: images and machine config
+
+Talos is configured through machine config documents; there is no login. The Image Factory builds an installer image from a schematic that lists system extensions and the board overlay[^factory]. RK1 uses the overlay `turingrk1` from `siderolabs/sbc-rockchip`.
+
+```yaml
+overlay:
+  name: turingrk1
+  image: siderolabs/sbc-rockchip
+customization:
+  systemExtensions:
+    officialExtensions:
+      - siderolabs/iscsi-tools
+      - siderolabs/util-linux-tools
+```
+
+The `siderolabs/talos` OpenTofu provider[^tf-provider] registers each schematic with `talos_image_factory_schematic`, renders each node's config with `talos_machine_configuration` plus a list of patches, and applies it with `talos_machine`. Version 0.12.0 is the release with `talos_machine` and `talos_cluster`, which also run OS (operating system) and Kubernetes upgrades. The patch list per node is `common`, then the role's patches, so a change that applies to every node lives in one file.
+
+Talos has no SSH (Secure Shell) and no shell, so Ansible has nothing to connect to. The provider covers what a playbook of `talosctl` calls would, with state and a plan diff[^talos-prod].
+
+<Aside type="caution" title="Encrypt the state">
+The OpenTofu state holds the cluster's CA (certificate authority) keys. In this setup it is committed to git encrypted with SOPS and age, and a wrapper decrypts it for each run, encrypts it again afterwards and deletes tofu's plaintext backup files, also on errors and signals. Never run bare `tofu` against it.
+</Aside>
+
+## Step 2: flash and apply
+
+Flash each module with `tpi` over the BMC, power it on and the node boots into maintenance mode, where `talosctl apply-config --insecure` is accepted without credentials[^rk1]. That is by design, so keep the nodes on a VLAN (virtual local area network) that nothing else reaches while they are unconfigured.
+
+```bash
+tpi flash -n 1 -i metal-arm64.raw
+tpi power on -n 1
+```
+
+After the first apply, `tofu apply` creates the etcd bootstrap through `talos_cluster`, and Flux takes over from git. A Flux part is a `Kustomization`; keep the list of parts in the repo and apply it with a make target, because Flux does not manage its own list. A part added to git but never applied by hand sat unstarted until the apply was added to the sync target (measured on this cluster, 2026-12-18).
+
+## Verification
+
+| Check | Command | Expected |
+|---|---|---|
+| etcd | `talosctl -n <cp-ip> etcd status` | three members, one leader, raft term not rising |
+| nodes | `kubectl get nodes` | four Ready |
+| plan | `tofu plan` | no changes |
+| API address | `kubectl --server https://192.0.2.20:6443 get --raw /livez` | `ok` |
+| Flux | `flux get kustomizations` | every part Ready, in order |
+
+## Replacing a control plane
+
+With a spare module in the slot, the order matters, because a wrong step can cost etcd quorum. The sequence below was run on a control plane on 2026-12-18 and is wrapped in a single command in the operations CLI (command-line interface) that refuses to start unless the other two control planes are healthy etcd members.
+
+1. Check the other two control planes are etcd members: `talosctl -n <other-ip> etcd members`.
+2. Flash the new module for that slot and let it boot into maintenance mode.
+3. Remove the dead member from etcd, using the ID (identifier) that `etcd members` printed for the old hostname: `talosctl -n <other-ip> etcd remove-member <id>`.
+4. Forget the old machine in the state: `tofu state rm 'talos_machine.node["node2"]'`.
+5. Create it again, targeting only that resource: `tofu apply -target='talos_machine.node["node2"]'`.
+6. Check `etcd members`, `tofu plan` (it should be empty) and the cluster's own health checks, then commit the state file.
+
+Replacing the worker with the data drive is different: its data is gone, so it is a restore from backups, not a replacement. See [operating Supabase, CloudNativePG and authentik on a small cluster](/reference/small-cluster-operations-gotchas/).
+
+## Gotchas and lessons learned
+
+### The NFS extension belongs only where `/etc/exports` exists
+
+The `siderolabs/nfs-server` extension starts a service that waits for `/etc/exports`. On a node that has the extension but no exports file, the service waits forever and Talos never finishes booting, while Kubernetes looks healthy. This was seen on a control plane on 2026-12-17.
+
+Build a second schematic with the NFS (Network File System) extensions, point only the worker at it, and write the exports file with an `EtcFileConfig` patch on that node. Two more things were needed there: an `EtcFileConfig` for `/etc/netconfig` with the udp and tcp transport lines, and a `KernelModuleConfig` for `nfsd` (nothing else loads it, and the service waits for `/sys/module/nfsd`). Use `no_root_squash` in the export if a CSI (Container Storage Interface) NFS driver creates volume directories as root.
+
+### `tpi flash` can stall for ever
+
+2 of 10 writes stalled on 2026-12-17, cause unknown. The operations CLI (command-line interface) around it stops the flash after 10 minutes and retries once, which worked both times. Put a timeout on any scripted flash.
+
+### Locally administered MACs and DHCP pins
+
+The five MACs (media access control addresses) on the board (four modules and the BMC) all have the locally administered bit set, so a module could in principle pick a new random MAC on boot and orphan its DHCP reservation. They stayed the same across reflashes, power cuts and reboots on 2026-12-17, and the reservations held. If your modules re-randomise, set static addresses in the machine config instead, which Talos supports natively. Either way, record the MACs: replacing a module means editing the reservation.
+
+### API server login settings live in `KubeAuthenticationConfig`
+
+Talos 1.15 takes the API server's authentication settings as their own machine config document, `KubeAuthenticationConfig`, and refuses the `--oidc-*` flags in `extraArgs`. The document is reloaded without a restart. Keep its `anonymous` section, which Talos enables by default for `/livez`, `/readyz` and `/healthz`: dropping it breaks health checks. The full pattern is in [one sign-in for a Kubernetes dashboard behind authentik](/guides/kubernetes-dashboard-authentik-single-sign-in/). Measured on 1.15.0-rc.0; the document name and fields come from the Talos machine configuration reference, so check them against the version you run.
+
+### Kubernetes upgrades
+
+Change `kubernetes_version` and apply. `talos_cluster` runs the rolling upgrade itself (what `talosctl upgrade-k8s` does). 1.37.4 to 1.38.0 on 2026-12-18 took 7 minutes and the API stayed up.
+
+Do not run `talosctl upgrade-k8s` by hand first. The provider then refuses with "unsupported upgrade path 1.38->1.38", because the cluster is already at the target and its state is not. The way out is to forget the resource and apply again:
+
+```bash
+tofu state rm talos_cluster.this
+tofu apply
+```
+
+The create that follows only re-sends the bootstrap, which a running cluster answers with AlreadyExists, and the state records the version again. Set `ignore_kubernetes_upgrade_drift = true` on `talos_machine` so the per-node resource does not fight the cluster resource over the same upgrade.
+
+### Config generation contract
+
+A provider release is built on one Talos version and cannot generate config for a newer contract. Pin `talos_version` in `talos_machine_secrets` to a contract the provider supports (here `v1.14` while the nodes ran 1.15), and bump it deliberately.
+
+## File reference
+
+```text
+tofu/
+  main.tf             one schematic per image flavour, talos_machine per node, talos_cluster
+  schematic.yaml      extensions for the three control planes
+  schematic-nfs.yaml  the same plus the NFS server, for the worker only
+  patches/            common, controlplane, local-emmc, worker
+clusters/ infrastructure/ databases/ apps/    Flux tree, applied in that order
+```
+
+## Related docs
+
+- [ARM64 k3s cluster operations](/guides/k3s-arm64-cluster-ops/) - the earlier cluster on the same hardware; BMC serial console recovery still applies.
+- [Securing kubectl with Cloudflare Access for SaaS](/guides/kubectl-cf-access/) - the same kubectl OIDC (OpenID Connect) idea with a different identity provider.
+- [Choosing a secrets backend](/reference/choosing-a-secrets-backend/) - why this cluster keeps SOPS and age.
+
+[^factory]: Sidero Labs, "Image Factory," Talos documentation. https://docs.siderolabs.com/talos/latest/learn-more/image-factory
+[^tf-provider]: Sidero Labs, "terraform-provider-talos," GitHub. https://github.com/siderolabs/terraform-provider-talos
+[^talos-prod]: Sidero Labs, "Production notes," Talos documentation. https://docs.siderolabs.com/talos/v1.13/getting-started/prodnotes
+[^rk1]: Sidero Labs, "Turing RK1," Talos documentation. https://docs.siderolabs.com/talos/v1.13/platform-specific-installations/single-board-computers/turing_rk1

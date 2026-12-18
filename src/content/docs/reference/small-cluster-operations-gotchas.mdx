@@ -1,0 +1,135 @@
+---
+title: Operating Supabase, CloudNativePG and authentik on a small Kubernetes cluster
+description: Gotchas from running authentik, Matrix, a self-hosted Supabase and CloudNativePG databases with S3 backups on a four-node home Talos cluster - operators that drop restart annotations or delete installs with their CRDs, backup generation names, UTC schedules, NFS volume reuse, ConfigMap restarts, chart values, and what a power-cut test does and does not prove.
+author: "Erfi Anugrah"
+category: kubernetes
+---
+
+This is a list of the faults met while running a small production-style stack on a four-node home Talos cluster (setup in [Talos Linux on Turing Pi 2 with OpenTofu and Flux](/guides/talos-turing-pi-opentofu-flux/)): authentik for login, a Matrix homeserver, a self-hosted Supabase, CloudNativePG (CNPG) Postgres clusters with backups to an S3-compatible store, and Flux to apply it all from git. Each item was met on the cluster between 2026-12-17 and 2026-12-18 and is stated as measured there. Versions are named where they matter. Nothing here is a general claim about the products beyond what that run showed.
+
+## TL;DR
+
+- Never delete an operator's CRDs (custom resource definitions) on a cluster where a live install depends on them; a lab reuses the live operator.
+- If an operator strips `restartedAt`, delete pods to restart them.
+- Give each CNPG database a backup generation in its object path, and bump it only on a rebuild from empty.
+- Write schedules in UTC (Coordinated Universal Time), and alert on the age of the newest backup.
+- Give NFS (Network File System) volumes a unique `subDir`, and keep local storage a named, non-default class.
+- Generate script ConfigMaps by content, read chart values from the release you install, and render a chart for webhooks before trying it.
+- Judge a power-cut test by the database and its client, not the operator's status.
+
+## How each item was checked
+
+| Item | Measured or documented | How it was checked |
+|---|---|---|
+| Operator CRD deletion removes the install | measured, once | it happened on 2026-12-18 while removing a lab |
+| Operator drops `restartedAt` | measured | rollout restart left the pods; a restore then failed one login |
+| CNPG refuses an occupied backup folder and a changed `bootstrap` | documented, and met on rebuild | CNPG docs, linked below |
+| Schedules in UTC | measured | `kubectl get scheduledbackups -A -o yaml` showed the next run 8 hours off |
+| NFS volume reuse | measured | a create, delete, recreate test with the same name |
+| ConfigMap scripts do not roll pods | measured | changed script, unchanged pod |
+| Chart list values replace the whole list | measured | the Auth service did not start until the chart's entries were restored |
+| Webhook from a lab chart blocked Flux | measured | Flux reconcile errors until the chart was removed |
+| Traefik `externalTrafficPolicy` | measured, cause not traced | Matrix login returned 500 without it |
+| Power-cut readings | measured, one cut per case | each shows one outcome |
+
+## Operators
+
+### A Supabase operator can delete the live install with its CRDs
+
+With the community Supabase operator (release 0.8.6), deleting a `core.supabase.io` custom resource definition (CRD) deleted the live install together with its volumes. That happened once on this cluster, while a lab install was being removed.
+
+Since then, this cluster follows three rules:
+
+- The operator watches every namespace and refuses a secret it did not create, so a lab must reuse the live operator and never install a second one.
+- A lab tear-down deletes the CRDs only when the lab installed them. If it cannot tell, it keeps them.
+- The operator keeps a key that is already set in its own secret. Restoring saved keys therefore means patching them into the secrets the operator made, which the install tooling does after the operator has created them.
+
+Vault's root key (the secrets store inside Supabase) is a file on the database volume, not a Kubernetes secret, so it must be saved separately or it is lost with the volume.
+
+### Operators can drop `restartedAt`, so `rollout restart` does nothing
+
+The same operator removes the `kubectl.kubernetes.io/restartedAt` annotation that `kubectl rollout restart` writes to the pod template, so the Deployment never sees a change and keeps its pods. Delete the pods and wait for the new ones. After a database restore this mattered: the old auth pod survived with connections from before the restore, and the first login failed once with "cached plan must not change result type". The restore now deletes the pods and fails if any auth connection is older than the restore.
+
+### CNPG backup generations
+
+CloudNativePG archives write-ahead log (WAL) files and base backups to a folder in object storage named after the cluster[^cnpg-backup]. It will not archive into a name that already holds another cluster's data, and it does not accept a changed `bootstrap` section on a running cluster[^cnpg-bootstrap]. So a database that is recreated from a backup needs a new folder name.
+
+Keep a `generation` value per database, use it in the object path (`.../<cluster>-<generation>/`), and have the rebuild procedure bump it only after the nodes are erased and the new cluster is bootstrapped from the previous generation's backup. Bumping it on a running cluster would be refused.
+
+### Testing a CNPG restore
+
+Recovery was tested by restoring a backup into a throwaway cluster pinned to the node with the data disk, then checking the data. A full rebuild from empty, including the restore, took 60 minutes on 2026-12-17, 15 of them one stalled flash. Databases lose at most about 5 minutes of writes. Run at least one restore from empty.
+
+## Schedules
+
+### Schedules run in UTC
+
+A CNPG `ScheduledBackup` and a CronJob without a time zone run in UTC (Coordinated Universal Time). Home was 8 hours ahead, so a "03:00 nightly" backup ran at 11:00 until it was noticed on 2026-12-18. A CronJob can set `spec.timeZone`[^cronjob]. For a `ScheduledBackup`, write the UTC time and keep a comment with the local time next to it, and read the next run back with `kubectl get scheduledbackups -A -o yaml`.
+
+### Alert on backup age, not on job success
+
+A job can succeed and write nothing useful. Alert on the age of the newest backup: here, a rule fires when the newest one is older than 36 hours or never happened, and the cluster's `verify` command checks the same.
+
+## Storage
+
+### NFS volumes can inherit an old volume's files
+
+With an NFS (Network File System) CSI (Container Storage Interface) storage class whose `subDir` has no unique part, a new volume that reuses a deleted volume's name gets the old one's files, because archiving the old folder fails the second time. Put a unique part in `subDir` (the PersistentVolume name, for one), and keep archived folders out of the way. A test that creates, deletes and recreates a volume with the same name, then reboots the NFS node, covers it.
+
+### Local storage has no default class
+
+The control planes' only disk is the eMMC (embedded MultiMediaCard) that etcd uses. Leaving `local` as a named, non-default class forces every workload that wants local disk to ask for it and pin itself to the worker.
+
+## Flux and Helm
+
+### A script in a ConfigMap does not restart its pod
+
+Changing a ConfigMap that holds a script does not roll the Deployment that mounts it. Use a kustomize `configMapGenerator`[^kustomize-cm], which names the ConfigMap by content hash, so the pod template changes when the script does.
+
+### Take chart settings from the release you install
+
+Read the values of the chart version you deploy (`helm show values <chart> --version <v>`[^helm-values], or the chart's tag in git), not the docs on the default branch. On this cluster the Supabase operator's docs on `main` described a setting the release did not have (`project.bootstrap` was `project.migrations` in 0.8.6). Also, setting a list in Helm values replaces the chart's whole list: setting the auth provider's `config` dropped the chart's entries, and the Auth service then did not start without `GOTRUE_SITE_URL`.
+
+### Charts can bring admission webhooks
+
+A lab chart installed its own ingress-nginx, whose admission webhook sat in front of every Ingress in the cluster and stopped Flux from managing authentik until it was removed. Before installing a chart to try something, render it and look for webhook configurations. Labs here are Flux parts named with a prefix and are applied by hand, ignored by the sync, verify and rebuild commands. On this cluster the same check fails by design on the infrastructure controllers, because cert-manager, CNPG and MetalLB bring webhooks.
+
+### Flux does not manage its own list of parts
+
+The list of Flux `Kustomization` parts is a file applied by hand. Before the sync command applied it, a new part added to git never started.
+
+## Ingress and login
+
+### Traefik needs `externalTrafficPolicy: Local`
+
+Without it, authentik saw itself served over `http://` and the Matrix login returned a 500 (measured on this cluster; the cause was not traced further). The policy is a Service setting[^svc-etp].
+
+### authentik applies a blueprint only when its file changes
+
+By itself it never undoes a change made in the web interface. A scheduled job that re-applies the blueprint hourly does, and a test that changes a setting by hand and checks that git's version comes back covers it.
+
+### Call media does not pass the HTTP proxy
+
+Matrix calls use LiveKit. Signalling goes through the proxy; the media goes straight to the cluster's load balancer address, so the router firewall needs accepts for the clients' networks. LiveKit refuses rooms nobody created, so a test client must create one first.
+
+### Images without a shell
+
+The Matrix Authentication Service and LiveKit command-line images have no shell. `exec` the binary itself. An `sh -c` exec into the first failed with a misleading "issued no token", and the call test is split into init and main containers for the same reason.
+
+## Reading a power-cut test
+
+In a power-cut test on one control plane, judge the result by what the database and its client say. An operator's status freezes when its own node is the one that died: [Multigres](/reference/multigres-failover/) still named the dead primary after 4 minutes, while asked directly in a second cut, a new one had taken over within 46 seconds. In the same test, a copy that had lost power crash-looped on an empty `consensus_term.json` until its disk was emptied by hand, and restoring a whole lost Multigres cluster from backup failed in every run, while the operator reported Healthy. Both runs are one power cut per column, so each shows one outcome and no build can be ranked from it. The write-up is in the lab results of the cluster, which are not public.
+
+## Related docs
+
+- [Talos Linux on Turing Pi 2 with OpenTofu and Flux](/guides/talos-turing-pi-opentofu-flux/) - the cluster these were met on.
+- [A Kubernetes dashboard behind authentik with one sign-in](/guides/kubernetes-dashboard-authentik-single-sign-in/) - the blueprint gotchas in context.
+- [Self-hosting Matrix + Element Call on k3s with Cloudflare and VyOS](/guides/self-host-matrix/) - the earlier Matrix stack on k3s.
+- [Choosing a secrets backend](/reference/choosing-a-secrets-backend/) - why this cluster stayed on SOPS (Secrets OPerationS) and age after a secrets-manager lab passed all three of its tests.
+
+[^cnpg-backup]: CloudNativePG, "Backup," CloudNativePG documentation. https://cloudnative-pg.io/documentation/current/backup/
+[^cnpg-bootstrap]: CloudNativePG, "Bootstrap," CloudNativePG documentation. https://cloudnative-pg.io/documentation/current/bootstrap/
+[^cronjob]: Kubernetes, "CronJob," Kubernetes documentation. https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/
+[^kustomize-cm]: Kubernetes SIGs, "configMapGenerator," Kustomize reference. https://kubectl.docs.kubernetes.io/references/kustomize/kustomization/configmapgenerator/
+[^helm-values]: Helm, "helm show values," Helm documentation. https://helm.sh/docs/helm/helm_show_values/
+[^svc-etp]: Kubernetes, "Service," external traffic policy, Kubernetes documentation. https://kubernetes.io/docs/concepts/services-networking/service/#external-traffic-policy
