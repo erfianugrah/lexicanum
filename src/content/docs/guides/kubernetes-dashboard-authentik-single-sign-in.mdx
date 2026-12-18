@@ -1,0 +1,267 @@
+---
+title: A Kubernetes dashboard behind authentik with one sign-in
+description: Put Headlamp behind authentik with an edge forward-auth gate that enforces MFA, a second gate at the cluster ingress so the edge cannot be walked around, and Headlamp's own OIDC login on implicit consent so the user signs in once and acts as themselves, with no cluster-admin service account.
+author: "Erfi Anugrah"
+category: kubernetes
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+This guide puts a web UI (user interface) for a Kubernetes cluster, Headlamp[^headlamp], behind authentik[^authentik] so that:
+
+- nobody reaches the UI without passing authentik, including from the LAN (local area network) straight to the cluster ingress;
+- multi-factor authentication (MFA) is required, and an account with no second factor is refused;
+- the user signs in once;
+- the UI has no rights of its own: every action runs as the signed-in person, under the API (application programming interface) server's role-based access control (RBAC).
+
+It was built on a home cluster in December 2026 (Headlamp chart 0.46.0, Talos Linux 1.15.0-rc.0, Kubernetes 1.38, Traefik as ingress, Caddy on a router in front of it). The cluster itself is described in [Talos Linux on Turing Pi 2 with OpenTofu and Flux](/guides/talos-turing-pi-opentofu-flux/); the same ideas apply to any cluster whose API server can trust an OIDC (OpenID Connect) issuer. Prerequisites: a running authentik with its embedded outpost, Caddy (or another reverse proxy with forward auth) at the edge, Traefik in the cluster, and cluster-admin on the cluster.
+
+## Architecture
+
+Two applications exist in authentik for one UI, and each has one job.
+
+| Application | Provider | Job |
+|---|---|---|
+| `headlamp-gate` | proxy provider, mode `forward_single` | Answers the proxies' "may this request pass" question. Its authorization flow demands MFA. |
+| `headlamp` | OAuth2/OpenID provider | Gives Headlamp an ID token, which the API server accepts. Its authorization flow is implicit consent. |
+
+```dot
+digraph {
+  rankdir=LR; bgcolor="transparent"; nodesep=0.3; ranksep=0.7;
+  fontname="Helvetica,Arial,sans-serif";
+  node [fontname="Helvetica,Arial,sans-serif", fontsize=11, shape=box];
+  edge [fontname="Helvetica,Arial,sans-serif", fontsize=9];
+  browser [label="browser"];
+  caddy [label="edge proxy: forward_auth"];
+  traefik [label="cluster ingress: forwardAuth middleware"];
+  outpost [label="authentik embedded outpost"];
+  headlamp [label="Headlamp"];
+  api [label="API server"];
+  browser -> caddy;
+  caddy -> outpost [label="check"];
+  caddy -> traefik [label="if allowed"];
+  browser -> traefik [label="direct, skipping the edge", style=dashed];
+  traefik -> outpost [label="check"];
+  traefik -> headlamp [label="if allowed"];
+  headlamp -> api [label="user's ID token"];
+}
+```
+
+1. The browser asks the edge proxy for the UI.
+2. The edge proxy asks the embedded outpost whether the request may pass (`forward_auth`). The outpost redirects an unauthenticated browser to authentik's login, which includes the MFA stage.
+3. The request goes on to Traefik, which asks the outpost again through a `forwardAuth` middleware.
+4. Headlamp starts its OIDC login by itself (`config.oidc.autoLogin: true` in the chart). authentik already has a session from step 2, and implicit consent shows no prompt, so the browser comes back with a code at once.
+5. Headlamp sends the user's ID (identifier) token to the API server on every call.
+
+### Component versions
+
+| Component | Version |
+|---|---|
+| Headlamp Helm chart | 0.46.0 |
+| Talos Linux | 1.15.0-rc.0 |
+| Kubernetes | 1.38 |
+| Ingress | Traefik, with Caddy at the edge |
+
+## Step 1: the gate in authentik
+
+Declare everything in a blueprint[^blueprints], so that the settings in git are the ones that stand. An MFA stage that denies accounts without a device, in its own authorization flow:
+
+```yaml
+- model: authentik_stages_authenticator_validate.authenticatorvalidatestage
+  id: ui-mfa-stage
+  identifiers: { name: ui-mfa }
+  attrs:
+    device_classes: [webauthn, totp]
+    not_configured_action: deny
+    last_auth_threshold: minutes=15
+- model: authentik_flows.flow
+  id: ui-mfa-flow
+  identifiers: { slug: ui-mfa }
+  attrs:
+    name: UI authorization with MFA
+    designation: authorization
+    authentication: require_authenticated
+- model: authentik_flows.flowstagebinding
+  identifiers:
+    target: !KeyOf ui-mfa-flow
+    stage: !KeyOf ui-mfa-stage
+  attrs: { order: 10 }
+```
+
+The proxy provider and its application, limited to one group by a policy binding:
+
+```yaml
+- model: authentik_providers_proxy.proxyprovider
+  id: ui-gate-provider
+  identifiers: { name: ui-gate }
+  attrs:
+    mode: forward_single
+    external_host: https://k8s.example.com
+    authorization_flow: !KeyOf ui-mfa-flow
+    invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+- model: authentik_core.application
+  id: ui-gate-app
+  identifiers: { slug: ui-gate }
+  attrs:
+    name: UI gate
+    provider: !KeyOf ui-gate-provider
+- model: authentik_policies.policybinding
+  identifiers:
+    target: !KeyOf ui-gate-app
+    group: !Find [authentik_core.group, [name, authentik Admins]]
+  attrs: { order: 0 }
+```
+
+`forward_single` protects one host. The domain mode protects a whole domain with one cookie, which is wider than this needs.
+
+The outpost entry goes last in the file. `!KeyOf` resolves only entries declared above the line that uses it, so an outpost listing `!KeyOf ui-gate-provider` above the provider fails to apply. This cost one failed blueprint run on this cluster.
+
+```yaml
+- model: authentik_outposts.outpost
+  identifiers: { managed: goauthentik.io/outposts/embedded }
+  attrs:
+    providers: [!KeyOf ui-gate-provider]
+```
+
+A blueprint is applied only when its file changes, so by itself it never undoes a change made in the web interface; a scheduled job that re-applies it hourly does, and a test that changes a setting by hand and waits for it to come back proves that. Deleting an entry from the file does not delete the object: set `state: absent`, let it apply, then remove the entry.
+
+## Step 2: forward auth at the edge and at the ingress
+
+Caddy's `forward_auth` directive[^caddy-fa] sends a subrequest to the outpost and lets the request through on a 2xx. The outpost's own paths (login callback, sign-out, and the check itself) must reach authentik on the same host name, so they are proxied first[^ak-caddy]:
+
+```caddyfile
+k8s.example.com {
+	route {
+		reverse_proxy /outpost.goauthentik.io/* 192.0.2.100:80
+		forward_auth 192.0.2.100:80 {
+			uri /outpost.goauthentik.io/auth/caddy
+			copy_headers X-Authentik-Username X-Authentik-Groups X-Authentik-Email
+		}
+		reverse_proxy 192.0.2.100:80
+	}
+}
+```
+
+Here `192.0.2.100` is the cluster ingress. The edge proxy is one door. A client on the LAN that sends `Host: k8s.example.com` straight to the ingress address would skip it, so the ingress checks too, with a Traefik `forwardAuth` middleware[^traefik-fa] pointing at the outpost's Traefik endpoint[^ak-traefik], attached to Headlamp's Ingress:
+
+```yaml
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata: { name: ui-gate, namespace: headlamp }
+spec:
+  forwardAuth:
+    address: http://authentik-server.authentik.svc.cluster.local/outpost.goauthentik.io/auth/traefik
+    trustForwardHeader: true
+    authResponseHeaders: [X-authentik-username, X-authentik-email]
+```
+
+The annotation on the Ingress is `traefik.ingress.kubernetes.io/router.middlewares: <namespace>-<name>@kubernetescrd`. An Ingress in the `authentik` namespace sends `/outpost.goauthentik.io` on the Headlamp host to the authentik server, so the callback and sign-out paths resolve in the cluster too.
+
+Traefik needs `externalTrafficPolicy: Local` on its service. Without it the source address and scheme are lost on the way in, and authentik believes it is served over `http://` (measured on this cluster: the Matrix login behind it returned a 500).
+
+## Step 3: Headlamp's own OIDC login, without a second prompt
+
+Headlamp needs a token the API server will accept, so it logs in again with its own OAuth2 provider. The default authorization flow shows a consent screen, which the user meets right after MFA. Use the implicit-consent flow instead: every request has already passed the gate, whose flow demands MFA, so this login only hands Headlamp a token.
+
+```yaml
+- model: authentik_providers_oauth2.oauth2provider
+  id: ui-provider
+  identifiers: { name: headlamp }
+  attrs:
+    client_type: confidential
+    client_id: headlamp
+    client_secret: !Env HEADLAMP_CLIENT_SECRET
+    grant_types: [authorization_code]
+    access_token_validity: hours=1
+    authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+    invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+    redirect_uris:
+      - { matching_mode: strict, url: "https://k8s.example.com/oidc-callback" }
+```
+
+The first version of this setup had two prompts in a row: MFA at the gate, then a consent screen, and with the same MFA flow on both applications, MFA twice. Implicit consent removed the second prompt. Headlamp still showed its own "Sign In" button after the gate, one more click with nothing to type; the chart value `config.oidc.autoLogin: true` (chart 0.46.0, rendered as `-oidc-auto-login=true`) makes it redirect to authentik on load, which comes straight back. If you do keep MFA on the OIDC application too, `last_auth_threshold` on the stage skips the second challenge when the two logins are minutes apart.
+
+Keep sessions short. Headlamp uses the ID token as the API credential, so the token lifetime is what a stolen browser tab gets: one hour here, with no `offline_access` scope and so no refresh token, and `sessionTTL: 3600` in Headlamp to match. See Headlamp's OIDC page[^headlamp-oidc] for the settings the chart takes; here the client id, secret, issuer, scopes and callback come from one Kubernetes secret and PKCE (Proof Key for Code Exchange) is on.
+
+## Step 4: the API server trusts the app's own issuer
+
+authentik gives every application its own issuer URL (Uniform Resource Locator), `https://auth.example.com/application/o/<slug>/`. The API server matches the issuer exactly[^k8s-authn], so a cluster that already trusts a `kubernetes` application for kubectl logins does not trust Headlamp's tokens. Add one `jwt` entry per application, each with its own audience (the client id), the same claim mappings and the `oidc:` prefix, so user names and group names cannot collide with local ones. On Talos 1.15 these entries live in the `KubeAuthenticationConfig` document, not in `--oidc-*` flags:
+
+```yaml
+apiVersion: v1alpha1
+kind: KubeAuthenticationConfig
+configuration:
+  anonymous:
+    enabled: true
+    conditions: [{ path: /livez }, { path: /readyz }, { path: /healthz }]
+  jwt:
+    - issuer: { url: https://auth.example.com/application/o/kubernetes/, audiences: [kubernetes] }
+      claimMappings:
+        username: { claim: preferred_username, prefix: "oidc:" }
+        groups: { claim: groups, prefix: "oidc:" }
+    - issuer: { url: https://auth.example.com/application/o/headlamp/, audiences: [headlamp] }
+      claimMappings:
+        username: { claim: preferred_username, prefix: "oidc:" }
+        groups: { claim: groups, prefix: "oidc:" }
+```
+
+One audience per issuer, so there is no need for `audienceMatchPolicy: MatchAny`. Then bind the group to a role in git:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: oidc-authentik-admins }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin }
+subjects:
+  - { apiGroup: rbac.authorization.k8s.io, kind: Group, name: "oidc:authentik Admins" }
+```
+
+## Step 5: no service account with rights
+
+Headlamp's Helm chart binds its own service account to `cluster-admin` by default. Turn that off (`clusterRoleBinding.create: false`) and set `config.unsafeUseServiceAccountToken: false`, so a missing or expired user token produces a login screen and never a silent fall back to the pod's rights. The pod then has no standing access to the API server.
+
+## Verification
+
+| Check | Expected |
+|---|---|
+| Open the UI in a private window | redirect to authentik, a WebAuthn or TOTP (time-based one-time password) challenge, then Headlamp with no consent screen |
+| Same, with an account that has no MFA device | refused at the gate |
+| Same, with an account outside the allowed group | refused at the gate |
+| `curl -H 'Host: k8s.example.com' http://192.0.2.100/` from the LAN | a redirect to authentik, not Headlamp's page |
+| Open the user menu in Headlamp | the name shown is the signed-in person, not a service account |
+
+## Gotchas and lessons learned
+
+- A blueprint is applied when its file changes, so a hand edit in the web interface stays until the hourly re-apply; see step 1, which also covers `state: absent`.
+- Changing `KubeAuthenticationConfig` on Talos needs a cluster apply, not a node reboot: the API server reloads it.
+- If authentik is down, nobody can use the UI, and nobody can log in to kubectl through authentik either. Keep the client-certificate admin kubeconfig for that case.
+- The edge proxy and the ingress need the same host name, or the outpost redirects to a name the browser did not ask for.
+- Leaving the UI on the LAN only (a `lan_only` import in the site block) is a separate decision, to be taken after the login has been tested from outside once.
+
+## File reference
+
+| File | Holds |
+|---|---|
+| authentik blueprint | MFA stage and flow, the `headlamp-gate` proxy provider and application, the `headlamp` OAuth2 provider and application, group bindings, the embedded outpost's provider list (last in the file) |
+| Headlamp HelmRelease values | OIDC settings from a secret, `autoLogin`, `sessionTTL`, no cluster-admin binding |
+| Traefik `Middleware` | `forwardAuth` to the outpost's `/outpost.goauthentik.io/auth/traefik` |
+| Outpost `Ingress` | `/outpost.goauthentik.io` on the UI's host name, routed to the authentik server |
+| Edge proxy site block | `forward_auth` plus the outpost path, LAN-only import |
+| Talos control plane patch | `KubeAuthenticationConfig` with one `jwt` entry per application |
+| `ClusterRoleBinding` | `oidc:<group>` to `cluster-admin` |
+
+## Related docs
+
+- [Securing kubectl with Cloudflare Access for SaaS](/guides/kubectl-cf-access/) - the earlier version of kubectl with OIDC, with a different identity provider.
+- [Talos Linux on Turing Pi 2 with OpenTofu and Flux](/guides/talos-turing-pi-opentofu-flux/) - where `KubeAuthenticationConfig` is applied.
+- [Traefik on k3s: custom deployment, plugins, middlewares, and Cloudflare Tunnel](/guides/k3s-traefik/) - Traefik middlewares in more depth.
+
+[^headlamp]: Headlamp, "Headlamp documentation". https://headlamp.dev/docs/latest/
+[^headlamp-oidc]: Headlamp, "OIDC," in-cluster installation. https://headlamp.dev/docs/latest/installation/in-cluster/oidc/
+[^authentik]: authentik, "Proxy provider," authentik documentation. https://docs.goauthentik.io/add-secure-apps/providers/proxy/
+[^ak-caddy]: authentik, "Caddy," proxy provider documentation. https://docs.goauthentik.io/add-secure-apps/providers/proxy/server_caddy
+[^ak-traefik]: authentik, "Traefik," proxy provider documentation. https://docs.goauthentik.io/add-secure-apps/providers/proxy/server_traefik
+[^blueprints]: authentik, "Blueprints," authentik documentation. https://docs.goauthentik.io/customize/blueprints/
+[^caddy-fa]: Caddy, "forward_auth (Caddyfile directive)". https://caddyserver.com/docs/caddyfile/directives/forward_auth
+[^traefik-fa]: Traefik Labs, "ForwardAuth," Traefik documentation. https://doc.traefik.io/traefik/middlewares/http/forwardauth/
+[^k8s-authn]: Kubernetes, "Authenticating," Kubernetes documentation. https://kubernetes.io/docs/reference/access-authn-authz/authentication/
