@@ -289,6 +289,10 @@ Modules - if lab-backed (see Modules section)
 References - only if the guide makes attributable factual claims (usually optional)
 ```
 
+`tests/docs.test.ts` "skeleton" enforces part of this in the build: every published doc has
+`author`, and every guide has Verification, Gotchas and File reference headings (the guides that
+predate the check are listed in `GUIDE_SECTIONS_EXEMPT`, which only shrinks).
+
 Patterns already established in the repo, reuse them: measurement-provenance +
 measured-vs-asserted separation; per-topic TL;DR; early "which to pick" table;
 "Reading the numbers"; closing decision-guide diagram; "Reproducing" section;

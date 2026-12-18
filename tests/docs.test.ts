@@ -393,3 +393,71 @@ describe.skipIf(!CHECK_BUILT)("built output", () => {
     expect(unexpected).toEqual([]);
   });
 });
+
+/**
+ * The skeleton in AGENTS.md "Skeletons" (lexicanum#180). Three new guides once shipped without
+ * `author:` and the build passed; only a reader caught it. Every published doc names its author,
+ * and every guide has the Verification, Gotchas and File reference sections.
+ *
+ * "Component Versions" is in the skeleton too but sits inside the architecture section in most
+ * guides (72 of 88 had no heading of that name, 2026-12-18), so it is not checked by heading.
+ *
+ * GUIDE_SECTIONS_EXEMPT holds the guides that predate this check and miss a section. It only
+ * shrinks: fix a guide, delete its line. A new guide cannot be added here.
+ */
+const GUIDE_SECTIONS: [string, RegExp][] = [
+  ["Verification", /verif/],
+  ["Gotchas", /gotcha/],
+  ["File reference", /file (reference|structure)/],
+];
+const GUIDE_SECTIONS_EXEMPT = new Set([
+  "guides/usb-port-power-switching-on-windows.mdx", // Verification, File reference
+  "guides/supabase-logs-backend-cache-estimate.mdx", // File reference
+  "guides/playback-rate-listening-test.mdx", // Verification
+  "guides/swd-and-voltage-glitch-harness-m483.mdx", // Verification, File reference
+  "guides/cortex-m-ram-copies-ghidra-replay.mdx", // Verification, File reference
+  "guides/prove-replacement-firmware-in-simulation.mdx", // Verification, Gotchas, File reference
+  "guides/mouse-sensor-register-tables-firmware.mdx", // Verification, File reference
+  "guides/vyos-dot.mdx", // Gotchas, File reference
+  "guides/openrouter-provider-audit.mdx", // File reference
+  "guides/ch32v305-wch-linke-read-only-triage.mdx", // Verification, File reference
+  "guides/windows-hardening.mdx", // Gotchas, File reference
+  "guides/sca-firmware-key-cortex-m.mdx", // Verification, File reference
+  "guides/radio-escape-hatch-without-swd.mdx", // File reference
+  "guides/vaultwarden-multi-site.mdx", // File reference
+  "guides/nrf52840-usb-flash-dump-without-debugger.mdx", // Verification, File reference
+  "guides/supabase-management-api-logs-endpoint.mdx", // Verification, Gotchas, File reference
+  "guides/supabase-shared-tenancy.mdx", // File reference
+]);
+
+function missingGuideSections(doc: (typeof docs)[number]): string[] {
+  const heads = doc.lines
+    .filter((l) => l.kind === "prose" && /^#{2,4} /.test(l.raw))
+    .map((l) => l.raw.toLowerCase());
+  return GUIDE_SECTIONS.filter(([, re]) => !heads.some((h) => re.test(h))).map(([name]) => name);
+}
+
+describe("skeleton", () => {
+  const published = docs.filter((d) => !d.isDraft);
+
+  test("every published doc names its author", () => {
+    expect(published.filter((d) => !d.frontmatter.author).map((d) => d.path)).toEqual([]);
+  });
+
+  test("every guide has Verification, Gotchas and File reference sections", () => {
+    const missing = published
+      .filter((d) => d.path.startsWith("guides/") && !GUIDE_SECTIONS_EXEMPT.has(d.path))
+      .map((d) => [d.path, missingGuideSections(d)] as const)
+      .filter(([, m]) => m.length > 0)
+      .map(([p, m]) => `${p}: ${m.join(", ")}`);
+    expect(missing).toEqual([]);
+  });
+
+  test("the guide exemption list only holds guides that still miss a section", () => {
+    const stale = [...GUIDE_SECTIONS_EXEMPT].filter((p) => {
+      const d = docs.find((x) => x.path === p);
+      return !d || missingGuideSections(d).length === 0;
+    });
+    expect(stale).toEqual([]);
+  });
+});
