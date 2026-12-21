@@ -1,0 +1,127 @@
+---
+title: Make single-use authentik invitations survive link previews
+description: Diagnose a consumed invitation before account creation, remove duplicate enrollment bindings, and check a Studio-only login in separate browser sessions.
+author: Erfi Anugrah
+category: homelab
+group: services
+---
+
+An invitation can show a password form and still fail as soon as the recipient submits it. In the installation described here, authentik had already deleted the invitation on a `GET`. A second copy of the same stage then asked for the deleted invitation.
+
+This guide covers an administrator inviting an external user to one application, Supabase Studio. It assumes you already have an authentik deployment, outbound email, and an application behind [forward auth](https://docs.goauthentik.io/add-secure-apps/providers/proxy/forward_auth/). For the ingress configuration see [Deploy Supabase on Kubernetes with Flux](/guides/supabase-kubernetes-deployment/).
+
+## Architecture
+
+The [upstream enrollment example](https://github.com/goauthentik/authentik/blob/version/2026.11.1/blueprints/example/flows-invitation-enrollment.yaml) puts Invitation before Prompt. This lets the prompt show prefilled fields. It also means a browser that loads the flow can reach the invitation check before the user enters anything.
+
+In [authentik 2026.11.1](https://github.com/goauthentik/authentik/blob/version/2026.11.1/authentik/stages/invitation/stage.py), the Invitation stage merges the fixed data into `prompt_data`, emits `invitation_used` and deletes a single-use invitation. The [User Write stage](https://github.com/goauthentik/authentik/blob/version/2026.11.1/authentik/stages/user_write/stage.py) creates the account later. A successful invitation check and a successful enrollment are separate events.
+
+For this application the administrator supplies the identity. The recipient only needs to set a password. That makes it possible to move the one-time check after an interactive step, while keeping it ahead of every account write.
+
+```dot
+digraph {
+  rankdir=LR; bgcolor="transparent";
+  node [shape=box,style=rounded];
+  preview [label="Open link"];
+  prompt [label="20: Password\nand confirmation"];
+  invite [label="25: Invitation"];
+  write [label="30: User Write\nStudio group"];
+  login [label="40: User Login"];
+  preview -> prompt;
+  prompt -> invite [label="submit"];
+  invite -> write [label="valid"];
+  invite -> "Denied" [label="invalid or used"];
+  write -> login;
+}
+```
+
+## Step 1: Locate the denial
+
+Check the invitation record, the events for the enrollment flow and the directory entry for the intended username. Compare timestamps in the same time zone. Keep the full invitation link, the message body and the raw request arguments out of logs and support tickets.
+
+| Observation | What to check next |
+| --- | --- |
+| `email_sent`, no browser request | Check delivery and the recipient's mail thread. A send event cannot confirm inbox delivery. |
+| `invitation_used` on a `GET`, no account | Check whether a preview reached the flow executor before the recipient. A request method alone cannot identify the client. |
+| The form appears, but the invite is already gone | Inspect all stage bindings in order. Look for a second Invitation stage or a different browser session that consumed the link. |
+| The invitation still exists after a denial | Confirm the recipient opened the current message and the invitation belongs to this flow. |
+| Account created, application denied | Check the user's actual groups, the application's policy bindings and the authorization flow before changing enrollment. |
+
+In this deployment the browser presenting the form and the one submitting it could have different sessions. The useful test was to open the same disposable invite in two independent browser contexts and inspect whether it still existed between them.
+
+## Step 2: Give the application its own group
+
+Create a non-superuser group for Studio. Bind that group to the Studio application, and keep any existing administrator access. If either group should suffice, use `any` for those group bindings. Keep mandatory authentication requirements in the authentication or authorization flow so an alternative group cannot skip them.
+
+This grants the administration interface of one project. It does not provide read-only access to the data in that project. Keep general directory administration and cluster administration separate. For a different application where the user also receives a Kubernetes credential, see [A Kubernetes dashboard behind authentik with one sign-in](/guides/kubernetes-dashboard-authentik-single-sign-in/).
+
+## Step 3: Bind the invitation exactly once
+
+Create a dedicated enrollment flow that requires an unauthenticated browser. In the flow's **Stage Bindings** tab, inspect the live stages in order. In this deployment the broken list was `10 Invitation, 20 Prompt, 25 Invitation, 30 User Write, 40 User Login`. Leaving order 10 in place meant that the form could load but the same invitation could never satisfy both checks.
+
+Use four bindings for the corrected flow:
+
+| Order | Stage | Configuration |
+| --- | --- | --- |
+| 20 | Prompt | Collect `password` and `password_repeat` with the password validation policy. Do not collect identity fields. |
+| 25 | Invitation | Disable **Continue flow without invitation**. This is the only invitation check. |
+| 30 | User Write | Create a new external user and assign the Studio group. |
+| 40 | User Login | Start the session for the new account. |
+
+With this order anyone can see the form, but a missing or invalid invitation must stop the flow before User Write. Do not use this arrangement if you need invitation data in the first prompt. It protects against a preview that loads the form without submitting it. It cannot rescue an invitation if User Write later fails, so check for an existing user before issuing one.
+
+If you use blueprints, remove the obsolete binding explicitly. This one-time migration fragment assumes the flow and stage have already been declared with the indicated blueprint identifiers:
+
+```yaml
+- model: authentik_flows.flowstagebinding
+  state: absent
+  identifiers: { target: !KeyOf enrollment, stage: !KeyOf invitation, order: 10 }
+```
+
+After confirming that order 10 has disappeared, remove the migration entry. This is the binding to keep in the recurring blueprint:
+
+```yaml
+- model: authentik_flows.flowstagebinding
+  identifiers: { target: !KeyOf enrollment, stage: !KeyOf invitation, order: 25 }
+```
+
+Apply the steady-state blueprint twice and run the same reconciliation job that normally applies it. Read the live stage list again. On the tested release, repeating the deletion of the already absent binding raised `RelatedObjectDoesNotExist`. The permanent blueprint passed repeated imports without that deletion.
+
+## Step 4: Issue a disposable invitation first
+
+Follow the [invitation instructions](https://docs.goauthentik.io/users-sources/user/invitations/) to create a short-lived, single-use invitation restricted to the new flow. Supply the account fields under **Custom attributes**. For a disposable test, use a unique username and an address that cannot receive mail:
+
+```yaml
+username: preview-check-001@example.invalid
+email: preview-check-001@example.invalid
+name: Preview check
+```
+
+Use the test link directly in a clean browser context. Do not email the disposable invitation. The [Invitation stage](https://docs.goauthentik.io/add-secure-apps/flows-stages/stages/invitation/) reads the invitation token from the link. Keep it out of terminal output, browser traces and screen recordings.
+
+## Verification
+
+These checks ran against authentik 2026.11.1 using Playwright and Chromium. The first check reproduced the premature consumption before the change. With the corrected bindings, the same test continued through to the project.
+
+1. Open the disposable link in a clean browser, wait for the password fields to render, then close that browser context. Confirm the invitation still exists.
+2. In a second, independent context, open the same link and submit a generated password twice. Check the signed-in identity against the invitation. The test account was external, had no superuser rights and belonged only to the Studio group.
+3. Confirm the invitation is gone. In the signed-in browser open Studio and wait for the project page. A redirect to the identity provider alone is insufficient.
+4. In a third context, try the consumed link again. Submit the form and confirm access is denied and no authenticated session exists.
+5. Delete the disposable account. Verify it is absent, and remove the test invitation if an earlier step failed before consumption.
+
+Only then send a fresh invitation to the intended recipient. If the mailbox groups messages with the same subject, identify the new message by the send time. Do not ask the recipient to forward the link.
+
+## Gotchas and lessons learned
+
+- An enrollment page can return a successful web response while its flow component displays a denial. Test the resulting session and the protected application.
+- A link preview that executes browser code can advance further than a simple header check. Use a real browser for the preview test.
+- The invitation token grants the right to enroll the fixed identity. Restrict the invitation to its flow, limit its lifetime and protect it like a password. Keep single use enabled.
+
+## File reference
+
+| Object | What to inspect |
+| --- | --- |
+| Enrollment blueprint | Flow, prompt fields, invitation requirement, User Write group and stage bindings. |
+| Application blueprint | Forward-auth provider, existing administrator access and the separate application group. |
+| Reconciliation job | Which blueprint it actually mounts and the order of the resulting bindings. |
+| Browser regression | Independent browser contexts, identity and group assertions, application access, denial on reuse and cleanup. |
