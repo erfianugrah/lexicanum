@@ -1,0 +1,202 @@
+---
+title: "Self-hosted Supabase SSO with SAML and OIDC through authentik"
+description: "SAML and OIDC sign-in on the self-hosted Supabase Docker stack (Auth v2.196.0) against an authentik 2026.11.1 identity provider, measured on 2026-12-21 - claim mapping into user_metadata.custom_claims, the OIDC allowlist, the email_verified failure without SMTP, forgeable JWT claims in RLS policies and a security-definer alternative, refresh never contacting the IdP, ban and delete timing, and the rsa-sha1 request signature."
+author: Erfi Anugrah
+category: supabase
+group: auth
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+The self-hosted Supabase stack can sign users in through an external identity provider over SAML (Security Assertion Markup Language) or OIDC (OpenID Connect). This reference records what happened when both protocols were wired to one authentik instance, how the IdP (identity provider)'s attributes reach the user and the JWT (JSON Web Token), and what an IdP-side change or a Supabase-side ban does to a live session. It is for someone deciding whether to build row-level security (RLS) on an IdP attribute, or planning how to offboard users on a self-hosted stack.
+
+The managed-platform probes of the same surfaces, using a lab-signed assertion instead of a real IdP, are in [Supabase Auth providers](/reference/supabase-auth-providers/). The stack's own defaults and the SAML metadata paths are in [Self-hosted Supabase Docker defaults in 2026](/reference/supabase-self-hosted-defaults/), which stopped at a rejected garbage response because it had no real IdP.
+
+Everything marked measured comes from one set of runs on 2026-12-21 from the sso-authentik experiment in the [supabase-lab](https://github.com/erfianugrah/supabase-lab) harness. The stack is the `docker/` directory of supabase/supabase at commit [`8617532`](https://github.com/supabase/supabase/tree/8617532ae1a41571d5d557cd24c6f5f2565d9230/docker) with the SAML override applied, running `supabase/gotrue:v2.196.0` (Auth), `supabase/postgres:17.6.1.136` and `envoyproxy/envoy:v1.39.1`, on one Docker Desktop host (Apple silicon) with the gateway at `localhost:8000`. The IdP is an authentik instance running 2026.11.1, reached over the public internet. Three test users had a `department` attribute of sales, finance and none. n is 1 sign-in per user and protocol unless a row says otherwise: these are pass or fail behaviours, not timings. A hosted Supabase project was not run for any row, so everything below is about the self-hosted stack. Where a row rests on reading source rather than a run, it says so.
+
+TL;DR:
+
+- A normal authentik login over SAML or OIDC produced a Supabase session, and `GET /auth/v1/user` answered 200 with it, for all three users on both protocols.
+- A SAML `attribute_mapping` puts IdP attributes in `user_metadata.custom_claims`, and a missing attribute takes the mapping's default. OIDC claims reach `custom_claims` only when the provider sets `custom_claims_allowlist`, and a claim the IdP sends as null arrives as null with no default.
+- Authentik's managed email scope returns `email_verified: false`. On a stack with no mail host, the first OIDC sign-in then fails with "Error sending confirmation email".
+- An RLS policy on the JWT's `custom_claims` is forgeable: the user can `PUT /auth/v1/user` a different value, refresh, and read the other department's rows. A security-definer function over `auth.identities.identity_data` kept the IdP's value in the same test.
+- A refresh does not contact the IdP. An attribute change or a deactivation at the IdP takes effect at the user's next IdP sign-in.
+- A Supabase admin ban or delete makes the next refresh fail with 400, but the access token issued before it kept working at the REST (representational state transfer) endpoint until it expired. A delete alone does not stop the user, because the next IdP sign-in creates a new user.
+- Auth signs every SAML AuthnRequest with rsa-sha1. Authentik ignored the signature with its default settings and verified it, after the password step, when given a certificate.
+
+## Which question each section answers
+
+| You want | Section | Measured answer |
+|---|---|---|
+| IdP attributes in the JWT or the user | [Claims](#claims) | SAML mapping with defaults; OIDC needs an allowlist |
+| First OIDC sign-in fails or the IdP refuses before login | [Setup traps with authentik](#setup-traps-with-authentik) | empty `grant_types`; `email_verified: false` without SMTP |
+| RLS on an IdP attribute | [RLS on the department claim](#rls-on-the-department-claim) | the JWT claim is forgeable; `identity_data` is not |
+| An IdP change reaching a live session | [Staleness after an IdP change](#staleness-after-an-idp-change) | only at the next IdP sign-in |
+| Removing a user | [Offboarding](#offboarding) | block at the IdP and ban or delete in Supabase; the token lives to `exp` |
+| What the SAML request signature protects | [The request signature](#the-request-signature) | rsa-sha1, ignored by default |
+
+## Setup
+
+The SAML layer needs `GOTRUE_SAML_PRIVATE_KEY` as base64 DER (Distinguished Encoding Rules) PKCS#1 (Public-Key Cryptography Standards). The `openssl rsa -traditional` flag does not exist in the macOS LibreSSL 3.3.6 on this host and produced an empty key, after which Auth crash-looped with "SAML private key not in PKCS#1 format". `openssl genrsa 2048 | openssl rsa -outform DER | base64` produced a working key there.
+
+The authentik SAML provider had its ACS (Assertion Consumer Service) URL (Uniform Resource Locator) set to `http://localhost:8000/auth/v1/sso/saml/acs`, the audience set to the stack's SP (service provider) entity ID (identifier) `http://localhost:8000/auth/v1/sso/saml/metadata`, HTTP-POST (Hypertext Transfer Protocol) binding, a signed assertion, a signed response off, and no verification certificate. Its mappings were authentik's managed Email, Name and Groups mappings plus a `department` mapping that returns `None` when the user has no department, so authentik omits the attribute. The Supabase side registered it with `POST /auth/v1/admin/sso/providers` and the secret key, using `metadata_url`: authentik's metadata URL answered 302 to a download URL, Auth followed it and stored the XML (Extensible Markup Language), and the response had `entity_id` from the metadata and `name_id_format` null.
+
+The OIDC provider was a confidential authentik OAuth2 provider with redirect `http://localhost:8000/auth/v1/callback` and the scopes openid, profile and email plus a `department` scope mapping. It was registered with `POST /auth/v1/admin/custom-providers`, `provider_type: oidc`, identifier `custom:ak`; discovery resolved and the create answered 201.
+
+## Claims
+
+| Case | `GET /auth/v1/user` result |
+|---|---|
+| SAML, user with a department | `app_metadata.provider` `sso:<provider id>`; `user_metadata.custom_claims` `{department: sales, groups: [<group>]}`; JWT `amr` `[{method: "sso/saml", provider: <provider id>}]` |
+| SAML, user without the attribute (authentik omits it) | `department` is `"none"`, the default in the Supabase `attribute_mapping` |
+| OIDC, no `custom_claims_allowlist` | session issued, `provider` `custom:ak`, `amr` `[{method: "oauth"}]`, no `custom_claims`: the `department` claim was dropped |
+| OIDC with `custom_claims_allowlist: ["department"]` (set by `PUT .../custom-providers/custom:ak`, 200) | `custom_claims.department` sales; for the user without a department, `null` |
+
+An OIDC claim the IdP sets to `None` is sent as null, where the SAML attribute is omitted and takes the default. The allowlist result matches the earlier managed-project finding that claims reach `custom_claims` only with the allowlist, and adds the no-allowlist case, which that run did not exercise.[^sb-custom-oauth]
+
+The same email over both protocols produced two `auth.users` rows, one SSO (single sign-on) user and one `custom:ak` user, with no linking (read with psql in the database container).
+
+## Setup traps with authentik
+
+Two failures on the OIDC path came from the IdP, not from Supabase.
+
+- An OAuth2 provider created through the authentik API (application programming interface) without `grant_types` is stored with an empty list, where a provider from the instance's blueprint had `[authorization_code, refresh_token]`. The IdP refused `/application/o/authorize/` with `invalid_request` ("The request is otherwise malformed") before any login, for every parameter combination tried. Setting the grant types fixed it.
+- Authentik's managed email scope returns `email_verified: False` (the scope expression was read from the API). Auth then treats the user as unconfirmed and sends a confirmation email. The login and the code exchange passed, and `/auth/v1/callback` answered 302 with `error=server_error` and "Error sending confirmation email", because the stack had no mail host (`lookup supabase-mail: no such host`). A self-hosted stack without SMTP (Simple Mail Transfer Protocol) fails the first OIDC sign-in from a default authentik provider this way. Replacing the scope with one returning `email_verified: True` gave sessions for all three users.
+
+## RLS on the department claim
+
+Two policies on two identical tables (rows: sales twice, finance once, none once) were queried through the REST endpoint with the publishable key and each user's own session.
+
+Policy A reads the JWT:
+
+```sql
+create policy jwt_claim on public.dept_docs
+  for select to authenticated
+  using ((auth.jwt()->'user_metadata'->'custom_claims'->>'department') = department);
+```
+
+Policy B calls a function that reads the IdP-written identity row. The function and both policies below are the definitions read back from the test database with `pg_get_functiondef` and `pg_policies`:
+
+```sql
+create or replace function public.sso_department() returns text
+language sql stable security definer set search_path = ''
+as $$
+  select i.identity_data->'custom_claims'->>'department'
+  from auth.identities i
+  where i.user_id = (select auth.uid())
+    and (i.provider like 'sso:%' or i.provider like 'custom:%')
+  order by i.last_sign_in_at desc nulls last
+  limit 1
+$$;
+revoke all on function public.sso_department() from public, anon;
+grant execute on function public.sso_department() to authenticated;
+
+create policy idp_claim on public.dept_docs_idp
+  for select to authenticated
+  using ((select public.sso_department()) = department);
+```
+
+Rows returned, by caller:
+
+| Caller | Policy A (JWT claim) | Policy B (`identity_data`) |
+|---|---|---|
+| no session | none | none |
+| SAML, sales user | sales, sales | sales, sales |
+| SAML, finance user | finance | finance |
+| SAML, user without the attribute (default `none`) | none | none |
+| OIDC, sales user (allowlist on) | sales, sales | sales, sales |
+| OIDC, user whose claim arrived as null | no rows | no rows |
+
+Then the sales user called `PUT /auth/v1/user` with `{data: {custom_claims: {department: "finance"}}}` (200), refreshed the session, and queried again:
+
+| Protocol | Refreshed JWT claim | Policy A | Policy B |
+|---|---|---|---|
+| SAML (n=2 for the PUT and refresh) | finance | finance rows returned | sales rows |
+| OIDC (n=1) | finance | finance rows returned | sales rows |
+
+After the PUT, `auth.users.raw_user_meta_data` held `finance` and `auth.identities.identity_data` still held `sales`. The next IdP sign-in reset the claim to `sales`. On this stack, then, a claim mapped into `user_metadata` is writable by the user and reaches newly issued JWTs until the next IdP sign-in, and a policy on that claim follows the forged value. The identity row is not writable through the user endpoint in this test, which is the input policy B relies on. That is a measurement of one function shape on one version, not a security review of it.
+
+## Staleness after an IdP change
+
+A user signed in as sales. Between sign-in and a refresh-token grant, the department was changed to finance at the IdP through its API.
+
+| Protocol | Refreshed JWT claim | Both policies after refresh | After a fresh IdP sign-in |
+|---|---|---|---|
+| SAML | sales | sales | claim finance; both policies finance |
+| OIDC | sales | sales | claim finance; both policies finance |
+
+A refresh does not contact the IdP, so a department change reaches the JWT and `identity_data` only at the user's next IdP sign-in. A user moved out of a department keeps its rows for as long as refresh tokens keep the session alive. Session lifetime and time-box settings were not varied.
+
+## Offboarding
+
+With the user signed in, one action ran between sign-in and a refresh-token grant, then REST was queried with the refreshed token (n=1 per cell).
+
+| Action | Refresh | REST after refresh | Fresh IdP sign-in afterwards |
+|---|---|---|---|
+| authentik: deactivate the user (SAML) | 200, claims unchanged | 200, sales rows | refused at the IdP password stage |
+| authentik: deactivate the user (OIDC) | 200, claims unchanged | 200, sales rows | refused at the IdP password stage |
+| Supabase admin: ban for 24 hours (SAML user, 200) | 400 | not reached | not run (unbanned afterwards, 200) |
+| Supabase admin: delete the user (SAML user, 200) | 400 | not reached | accepted: a new user is created and gets sales rows |
+
+The access token issued at sign-in was also used at REST after each admin action (`JWT_EXPIRY` was 3600 on this stack):
+
+| Admin action (200) | REST with the pre-issued access token | Refresh |
+|---|---|---|
+| ban for 24 hours | 200, sales rows | 400 |
+| delete the user | 200, sales rows | 400 |
+
+Deactivating a user at the IdP does not end the Supabase session, because refresh never contacts the IdP. A ban or delete in Supabase makes the next refresh fail, and the existing access token keeps working until its `exp`, up to an hour here. The reading in the run record is that PostgREST checks the token's signature and claims, not the session or user row; that is an inference from this result, not a source read. A shorter `JWT_EXPIRY`, or an RLS check against `auth.sessions` or `auth.users`, would narrow the window, and neither was measured. Offboarding in this setup needs both sides: block the user at the IdP, and ban or delete the user (or sign them out) in Supabase.
+
+An admin lookup by email in one attempt matched two SSO users, one per SAML provider registered on the stack, so no admin call was made on that attempt; look users up by id when several providers share an email.
+
+## The request signature
+
+Auth always signs the SAML AuthnRequest (the HTTP-Redirect binding), and the algorithm is rsa-sha1.
+
+Measured with an invented IdP metadata document that nothing contacted, over one request per SP key size: the redirect URL carried `SAMLRequest`, `RelayState`, `SigAlg` and `Signature` in that order, with `SigAlg` equal to `http://www.w3.org/2000/09/xmldsig#rsa-sha1` for both a 2048-bit and a 4096-bit RSA (Rivest-Shamir-Adleman) key (the signature was 256 and 512 bytes), and no embedded `<Signature>` element in the request XML. The decoded request had `NameIDPolicy` format `persistent` with `AllowCreate` true, although the invented metadata listed emailAddress; the policy changes only when the stored provider row has a name ID format.
+
+From source, read at the commits below: `newSAMLServiceProvider` in `internal/api/saml.go` passes `SignRequest: true` as a literal, with no configuration field behind it, and the SAML configuration struct in `internal/conf/saml.go` has no field that selects a signature algorithm.[^sb-auth-saml] The library it calls, crewjam/saml v0.4.14, uses `RSASHA1SignatureMethod` whenever signing is on.[^crewjam-new] The generated SP metadata leaves `AuthnRequestsSigned` unset, so the metadata does not declare what every SP-initiated request does.
+
+Against authentik 2026.11.1, with a valid rsa-sha1 signature:
+
+| Request | Provider with a verification certificate | Provider without one (default) |
+|---|---|---|
+| valid signature | accepted; login; session; `/user` 200 | accepted |
+| one character of `Signature` changed | the SSO endpoint answered 302 to the login flow; after the password step the provider endpoint answered 400 and authentik logged `configuration_error`, "Failed to verify signature"; no SAML response | accepted; session; `/user` 200 |
+
+With no verification certificate, authentik ignores request signatures, so the signature Auth always adds protects nothing on that side. With verification on, it accepts Supabase's rsa-sha1 signature, and the check runs after the user has authenticated, not before. Whether other IdPs accept or reject rsa-sha1 request signatures was not tested, and neither was a hosted project's Auth.
+
+## Evidence
+
+| Claim | Status | How it was checked |
+|---|---|---|
+| SAML and OIDC sign-in gives a session and `/auth/v1/user` 200 | measured 2026-12-21 | three users on both protocols against an authentik 2026.11.1 instance; a driver script completed the IdP's flow executor |
+| SAML mapping defaults; OIDC allowlist and null claim | measured 2026-12-21 | `/auth/v1/user` read per user, with and without the allowlist |
+| `email_verified: false` failure; empty `grant_types` refusal | measured 2026-12-21 | the IdP's scope expression read from its API; sign-ins before and after each fix |
+| Two `auth.users` rows for one email across protocols | measured 2026-12-21 | psql in the database container, n=1 |
+| JWT claim forgeable, identity data intact | measured 2026-12-21 | PUT then refresh then REST against both policies; SAML n=2 for the PUT, OIDC n=1 |
+| Staleness after an IdP change | measured 2026-12-21 | attribute changed at the IdP between sign-in and refresh, n=1 per protocol |
+| Ban, delete and deactivate effects; token valid until `exp` | measured 2026-12-21 | n=1 per cell, `JWT_EXPIRY` 3600 |
+| rsa-sha1 `SigAlg` for 2048-bit and 4096-bit keys | measured 2026-12-21 and read from source | one request per key size; source at the commits cited below |
+| Authentik verifies or ignores the request signature | measured 2026-12-21 | valid and tampered signature against a verifying and a non-verifying provider, one user each |
+| Why PostgREST accepts the old token | inferred | not checked in PostgREST source |
+| SQL (Structured Query Language) text of the function and policies | read from the database | `pg_get_functiondef` and `pg_policies` on the test stack |
+
+### Not covered
+
+- A hosted Supabase project: no row above was run there. The same Auth code is likely but was not shown.
+- Other IdPs (Okta, Entra) and their handling of rsa-sha1 or encrypted assertions.
+- Session lifetime and time-box settings, `auth.admin.signOut`, IdP-initiated login, response and assertion signing variants, and `GOTRUE_SAML_PRIVATE_KEY_NEXT` rotation (read in source, not run).
+- A Kubernetes-hosted stack: the admin routes needed to register the IdP there were not reachable from the test host.
+- More than one sign-in per user and protocol.
+
+## Related docs
+
+- [Supabase Auth providers](/reference/supabase-auth-providers/) - the managed-project probes of custom OIDC, passkeys and SAML with a lab-signed assertion; this page adds a real IdP on the self-hosted stack.
+- [Self-hosted Supabase Docker defaults in 2026](/reference/supabase-self-hosted-defaults/) - the stack, gateway and SAML metadata paths this page builds on.
+- [Supabase Auth end to end](/reference/supabase-auth-end-to-end/) - how tokens are signed and verified, which explains why an issued access token outlives a ban.
+- [RLS without Supabase Auth](/reference/rls-without-supabase-auth/) - setting `request.jwt.claims` yourself, the other side of policies that read the JWT.
+
+[^sb-custom-oauth]: Supabase, "Custom OAuth/OIDC providers," Supabase Docs. https://supabase.com/docs/guides/auth/custom-oauth-providers
+[^sb-auth-saml]: Supabase, "internal/api/saml.go, internal/api/sso.go, internal/conf/saml.go," supabase/auth, GitHub, at commit 0204331 (tag v2.196.0). https://github.com/supabase/auth/tree/0204331ca41a5b49f076b6fa3dc6c0d20b996590/internal
+[^crewjam-new]: crewjam, "samlsp/new.go and service_provider.go," crewjam/saml, GitHub, at commit b07b16c (tag v0.4.14). https://github.com/crewjam/saml/tree/b07b16cf83c4171d16da4d85608cb827f183cd79
