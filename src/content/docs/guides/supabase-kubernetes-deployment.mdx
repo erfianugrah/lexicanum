@@ -1,0 +1,99 @@
+---
+title: Deploy Supabase on Kubernetes with Flux
+description: Install the Supabase operator with Flux, preserve the project keys, and split Studio behind Authentik from the public SDK API through Envoy. Includes DNS cutover, verification, and rollback.
+author: Erfi Anugrah
+category: supabase
+group: operations
+---
+
+Deploy the community Supabase operator and a project on an existing Talos Kubernetes cluster, then give Studio and the SDK (software development kit) API (application programming interface) separate hostnames. The cluster runs PostgreSQL and its storage; Flux applies the manifests; the edge proxy terminates HTTPS (Hypertext Transfer Protocol Secure). This guide assumes you already have Flux, a storage class, an ingress controller, Authentik, and DNS (Domain Name System) for the two names. For a single machine using Docker Compose, start with the [self-hosted defaults reference](/reference/supabase-self-hosted-defaults/) instead.
+
+## Architecture
+
+Use `studio.example.com` for operators and `api.example.com` for applications. The app API goes through Envoy, so it still receives the Supabase `apikey` and the user's `Authorization` header. Studio has its own login and talks to its backend services inside the cluster. Leave PostgreSQL, postgres-meta, and the Auth admin surface off the public ingress.
+
+```dot
+digraph {
+  rankdir=LR; bgcolor="transparent"; node [shape=box];
+  admin [label="Operator browser"];
+  client [label="App or SDK"];
+  studio [label="Studio ingress"];
+  api [label="SDK ingress"];
+  idp [label="Authentik outpost"];
+  envoy [label="Envoy"];
+  services [label="Auth, PostgREST,\nStorage, Realtime"];
+  db [label="PostgreSQL"];
+  admin -> studio [label="HTTPS"];
+  studio -> idp [label="forward auth"];
+  studio -> "Studio" [label="allowed"];
+  "Studio" -> db [label="via postgres-meta"];
+  client -> api [label="HTTPS / WebSocket"];
+  api -> envoy [label="allowed client routes"];
+  envoy -> services -> db;
+}
+```
+
+The Kubernetes deployment used Traefik, Caddy, and the operator and project charts from the same [pinned upstream source](https://github.com/supabase-community/supabase-kubernetes/tree/c8dac4689e6a68eb2524a9830e37af918b370944). Render the charts you intend to use: the upstream [Docker HTTPS instructions](https://supabase.com/docs/guides/self-hosting/self-hosted-proxy-https) describe the URL (Uniform Resource Locator) contract, but their environment-file names are not chart values.
+
+## Step 1: Install the operator before creating a project
+
+Create the application namespace and a Flux `GitRepository` pinned to the tested upstream commit. Point two [HelmReleases](https://fluxcd.io/flux/components/helm/helmreleases/) at `./charts/supabase-operator` and `./charts/supabase-project` under that source. Give the project release a `dependsOn` entry for the operator release. The operator owns cluster-scoped custom resource definitions (CRDs); application namespaces alone do not isolate a second installation of those definitions.
+
+Start with the database, the services the app needs, and their persistent volumes. On a small cluster, install optional services only after their resource requests fit. If you use node-local disks, select a storage class and a node that can satisfy each workload's affinity. A local volume ties recovery to that node or to a restore onto a replacement volume. Keep a database and object backup outside the cluster and rehearse both restores before you depend on the service.
+
+Use `flux get helmreleases -n supabase` to check reconciliation. Then inspect the operator-managed workloads, volume bindings, and their Services with `kubectl -n supabase get pods,pvc,svc`. A Helm release can be Ready before the workloads that its custom resources create are serving traffic.
+
+## Step 2: Keep the generated keys recoverable
+
+Confirm which Secrets the operator owns before trying to bring your own. In the tested release, the operator generated its credentials on first install and refused to adopt a Secret that it did not own. Save the keys required for recovery in an encrypted store. Restore them into the operator-created objects and verify that the workloads reload them. A key saved only in a database volume needs its own restore check; exporting the Kubernetes Secrets misses it.
+
+Treat the SAML (Security Assertion Markup Language) service-provider signing key as a separate secret. Keep it stable across rebuilds, and feed it to Auth through a Secret reference. [Flux SOPS (Secrets OPerationS) decryption](https://fluxcd.io/flux/guides/mozilla-sops/) can restore an encrypted manifest without storing the plaintext key in git. Test recovery by reading the restored service-provider metadata and checking which signing certificate it advertises.
+
+## Step 3: Route Studio behind the identity provider
+
+Disable the chart's combined public ingress when replacing it with your own. Set up an Authentik [single-application forward-auth provider](https://docs.goauthentik.io/add-secure-apps/providers/proxy/forward_auth/) for `https://studio.example.com` and bind access to your operator group. Send `/outpost.goauthentik.io/` to Authentik's outpost; apply forward auth to the Studio routes before forwarding them to Studio. Make the public edge and the cluster controller agree on the original HTTPS scheme and host. Accept forwarding headers only from the proxies you control.
+
+Test a signed-out redirect to the intended identity provider, then complete a login with both an allowed account and an account outside the operator group. A redirect proves that the outpost answered. Use the two browser runs to verify authorization, cookies, and the final callback. Confirm Studio can load and query the project after login. Check this from the actual network your operators use; an internal DNS answer may never reach a machine using a managed resolver.
+
+## Step 4: Set the SDK URL and expose only the app routes
+
+Set the project chart's `project.publicUrl` to `https://api.example.com`. Inspect the live Auth workload for `API_EXTERNAL_URL=https://api.example.com/auth/v1`. `SITE_URL` is the app's return destination, and the Auth redirect allowlist controls additional destinations. Changing the API hostname can also change the session issuer, so check consumers that pin it.
+
+On the SDK ingress, route the required REST (representational state transfer), Storage, Realtime and GraphQL prefixes to Envoy. Keep the Auth rules exact: include the session endpoints and the OAuth and SAML paths your app uses. For SAML, inspect `/auth/v1/sso/saml/metadata` and register the entity ID (identifier) and ACS (Assertion Consumer Service) URL from that document. For OIDC (OpenID Connect), register `https://api.example.com/auth/v1/callback` with the identity provider. Authentik access to Studio is independent of either app-user login.
+
+Keep Auth administration on the cluster network. Wherever public signup is out of scope, leave `/auth/v1/signup` and any other enrollment paths you do not intend to support out of the ingress. Review Auth settings as well: a cluster-only smoke client can still use an internal route, so an enabled Auth feature does not imply that the public ingress should forward it. Check grants and row security on exposed PostgREST schemas, and public-bucket flags on Storage. A publishable key identifies an app; authorization depends on the role and policies behind it. See [Supabase data surface lockdown](/reference/supabase-data-surface-lockdown/) for the database checks.
+
+## Verification
+
+Stage the cluster routes and TLS (Transport Layer Security) proxy before publishing public DNS. From an internal host, check the staged proxy against the expected hostname. After publishing, repeat with a public resolver and from an outside network. Do not send a service key in the public deny checks.
+
+| Check | Expected result |
+| --- | --- |
+| Signed-out Studio at `/` | Redirects to Authentik. An allowed user opens Studio; a user outside the group does not. |
+| SDK host at `/storage/v1/version` | Storage answers `200`. This checks routing, not object policies. |
+| SDK host at `/auth/v1/sso/saml/metadata` | The XML (Extensible Markup Language) entity ID and ACS use the SDK hostname, and the signing certificate matches the configured key. |
+| SDK host at `/auth/v1/admin/users` and `/pg/` | Ingress `404`, rather than a downstream credential check. Verify the needed admin operation separately from inside the cluster. |
+| Studio host at old SDK paths | No request reaches the app API. |
+| Real SDK client | A publishable key plus a test user session can perform a scoped read and write. A second user cannot read the first user's row. Compare the bytes in a Storage upload and download. |
+| Realtime | Subscribe, insert through REST, and receive the matching row. A successful WebSocket handshake alone does not establish row delivery. |
+
+On the reference deployment, the staged TLS edge returned `200` for Storage version and SAML metadata, `302` for signed-out Studio, and `404` for Auth admin, email signup, and old SDK routes on Studio. The metadata advertised the new entity ID and ACS. Public DNS resolved both names. A separate browser check completed Studio login and reached the Storage version endpoint with the browser's managed network connection active. The pre-cutover SDK smoke exercised signup, REST, row security, and an upload/download; it subscribed to Realtime but did not receive the insert. The new API hostname accepted the WebSocket upgrade, but row delivery and the app-user SAML and OIDC logins remain unverified.
+
+Record the login and the session check separately for SAML and OIDC: provision a test identity, complete the browser flow, then read the user through the SDK using the issued session. Record only the outcome. Treat authorization codes, assertions, sessions, and API keys as secrets in proxy and application logs.
+
+## Gotchas and lessons learned
+
+- Do not delete the operator CRDs to reset a test deployment on a shared cluster. The test can delete custom resources that belong to the live project. Use a separate cluster for operator lifecycle and destructive restore tests.
+- A hostname move has three rollback points: the public edge route, DNS, and the Auth/ingress manifests. Close the public route before restoring a shared Studio-and-API ingress. DNS takes time to expire and cannot act as the immediate access control.
+- Preserve response bytes for object transfers. Avoid blanket response compression or caching on app API routes. Confirm upgrades and timeouts support Realtime, and that any request limit is no smaller than the uploads you want to support.
+- Preserve the app URL, signing keys, and callbacks when restoring, or explicitly rotate them and plan for sessions and stored integrations to change.
+
+## File reference
+
+| Manifest | Responsibility |
+| --- | --- |
+| Flux source and `HelmRelease` manifests | Pin the operator and project charts, define storage and project settings, and enforce install order. |
+| SDK and Studio ingress manifests | Define client path allowlists, the Studio forward-auth middleware, and the outpost callback route. |
+| Encrypted Secret manifests | Restore declarative settings such as the SAML signing key without publishing it. |
+| Edge proxy and authoritative DNS | Serve HTTPS for both names and keep management-only services out of the public routing table. |
+| Backup and smoke jobs | Verify off-cluster restore and exercise the project as an application would. |
