@@ -25,7 +25,7 @@ const P = {
 
 // Category hues from src/styles/house-starlight.css (dark), indexed by
 // TAXONOMY order from src/lib/taxonomy.mjs.
-const HUES = [
+export const HUES = [
   "#6fc39a", // 1: supabase
   "#eb9a5c", // 2: cloudflare
   "#aaa6f0", // 3: kubernetes
@@ -34,7 +34,9 @@ const HUES = [
   "#ec8f8f", // 6: forge
   "#d9bb5c", // 7: secrets
   "#b3c96a", // 8: hardware
-  "#aab6d6", // 9: workstations
+  "#aab6d6", // 9: reverse-engineering
+  "#e8a3b3", // 10: coding-agents
+  "#7db8d8", // 11: workstations
 ];
 
 // satori needs woff or ttf; installed by @fontsource packages.
