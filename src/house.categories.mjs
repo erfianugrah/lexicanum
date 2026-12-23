@@ -1,7 +1,7 @@
 /**
  * The "house Starlight kit" category list: generic, reusable for any Starlight
  * site. Each category gets a hue from the --house-hue-N palette by its 0-based
- * index (wrapping: idx 9 -> hue 1).
+ * index (wrapping: idx 11 -> hue 1).
  *
  * Components derive guide/reference kind from the entry id prefix:
  * "guides/" -> guide, "reference/" -> reference.

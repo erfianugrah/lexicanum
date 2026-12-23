@@ -48,7 +48,7 @@ const FONT_FILES = {
 };
 
 // Taxonomy ids in order, from the one table (a hardcoded copy here went stale
-// when categories were added). Hues wrap at 9, as in the sidebar.
+// when categories were added). Hues wrap at 11, as in the sidebar.
 const TAX_ORDER = TAXONOMY.map((c) => c.id);
 
 /** Count .mdx files in src/content/docs/<sub>/ */
