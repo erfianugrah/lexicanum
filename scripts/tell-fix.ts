@@ -25,7 +25,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { parseMdx } from "../tests/lib/mdx";
 import { pins } from "../tests/lib/pins";
-import { type Para, ModelError, accept, allowedQuotes, ask, batches, chatJson, paragraphs } from "./tell-review";
+import { type Para, ModelError, accept, allowedQuotes, ask, chatJson, docGroups, paragraphs } from "./tell-review";
 
 const FIX_MODEL = process.env.TELL_FIX_MODEL ?? "moonshotai/kimi-k3.1-pro";
 
@@ -125,7 +125,7 @@ interface Outcome {
   kinds: string[];
 }
 
-async function fixParagraph(file: string, p: Para, flags: { kind: string; quote: string }[]): Promise<{ text: string | null; reason?: string }> {
+async function fixParagraph(file: string, p: Para, group: Para[], flags: { kind: string; quote: string }[]): Promise<{ text: string | null; reason?: string }> {
   const pinned = pinnedFor(file);
   const [marker, body] = splitMarker(p.text);
   let current = body;
@@ -136,7 +136,8 @@ async function fixParagraph(file: string, p: Para, flags: { kind: string; quote:
     const why = guard(body, out, pinned);
     if (why) return { text: null, reason: why };
     const probe: Para = { line: p.line, lines: p.lines, text: out };
-    const again = (await ask([probe]))
+    // Ask with the neighbours the gate will send, or the two can disagree.
+    const again = (await ask(group.map((q) => (q.line === p.line ? probe : q))))
       .map((r) => accept(r, file, [probe], []))
       .filter((f): f is NonNullable<typeof f> => f !== null);
     if (!again.length) return { text: marker + out };
@@ -148,10 +149,12 @@ async function fixParagraph(file: string, p: Para, flags: { kind: string; quote:
 
 async function fixFile(file: string, dry: boolean): Promise<Outcome[]> {
   const raw = readFileSync(file, "utf8");
-  const paras = paragraphs(parseMdx(file, raw));
+  const doc = parseMdx(file, raw);
+  const paras = paragraphs(doc);
+  const groups = docGroups(doc);
   const allowed = allowedQuotes(raw);
   const byPara = new Map<number, { kind: string; quote: string }[]>();
-  for (const group of batches(paras)) {
+  for (const group of groups) {
     for (const r of await ask(group)) {
       const f = accept(r, file, group, allowed);
       if (f) byPara.set(f.line, [...(byPara.get(f.line) ?? []), { kind: f.kind, quote: f.quote }]);
@@ -168,7 +171,7 @@ async function fixFile(file: string, dry: boolean): Promise<Outcome[]> {
       outcomes.push({ file, line: p.line, status: "skipped", reason: "blockquote", kinds });
       continue;
     }
-    const { text, reason } = await fixParagraph(file, p, flags);
+    const { text, reason } = await fixParagraph(file, p, groups.find((g) => g.some((q) => q.line === p.line)) ?? [p], flags);
     if (text === null) {
       outcomes.push({ file, line: p.line, status: "skipped", reason, kinds });
       continue;

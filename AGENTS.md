@@ -513,8 +513,12 @@ The local default is the configured upstream, or `HEAD` without one. The diff
 includes tracked working-tree edits. CI passes the PR base SHA or the commit
 before the push, falling back to `HEAD~1` if that base is missing or invalid.
 A local run against `HEAD` once missed an unpushed commit that then failed CI.
-The model varies run to run: a paragraph that passed once can draw a flag on
-its next review. Reword a real flag; clear a wrong one for that doc with
+Each doc is cut into fixed groups of ten paragraphs and every group holding an
+edit is sent whole; only flags on edited paragraphs count. The verdict depends
+on the neighbours in the request, so grouping by diff made local and CI runs
+disagree (`docs/research/2026-12-23-tell-review-grouping.md`). The model can
+still change its answer between days: a paragraph that passed once can draw a
+flag on its next review. Reword a real flag; clear a wrong one for that doc with
 `{/* tells-ok: <quote> */}` (does not render). The checker drops flags whose
 quote does not match eligible text or matches a clearance. A review error,
 including an unreachable model, fails the job (exit 2). The 2026-11-18 corpus

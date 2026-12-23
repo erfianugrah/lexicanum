@@ -171,13 +171,18 @@ export function accept(raw: unknown, file: string, paras: Para[], allowed: strin
   return { file, line: hit.line, kind, quote, rewrite: String(r.rewrite ?? "") };
 }
 
-/** Paragraph batches small enough for one request each. */
-export function batches(paras: Para[], maxChars = 12000): Para[][] {
+/**
+ * Paragraph batches small enough for one request each. A verdict depends on
+ * how many paragraphs share the request: one real aphorism was flagged 10 of 10
+ * times alone and 0 of 10 among 60 others. Ten gave the same flags on every
+ * repeat (docs/research/2026-12-23-tell-review-grouping.md).
+ */
+export function batches(paras: Para[], maxChars = 12000, maxParas = 10): Para[][] {
   const out: Para[][] = [];
   let cur: Para[] = [];
   let size = 0;
   for (const p of paras) {
-    if (cur.length && size + p.text.length > maxChars) {
+    if (cur.length && (cur.length >= maxParas || size + p.text.length > maxChars)) {
       out.push(cur);
       cur = [];
       size = 0;
@@ -251,20 +256,41 @@ export async function ask(group: Para[]): Promise<unknown[]> {
   return obj.flags;
 }
 
-export async function reviewFile(file: string, only?: Set<number>): Promise<Flag[]> {
-  const raw = readFileSync(file, "utf8");
-  const doc = parseMdx(file, raw);
-  let paras = [...titles(doc), ...paragraphs(doc)].sort((a, b) => a.line - b.line);
-  if (only) paras = touched(paras, only);
+export interface Task {
+  file: string;
+  /** Everything sent in the request. */
+  group: Para[];
+  /** The paragraphs whose flags count. */
+  report: Para[];
+  allowed: string[];
+}
+
+/**
+ * The requests for one doc. Groups are cut from the whole doc before the edited
+ * paragraphs are picked, so the same text is always asked about with the same
+ * neighbours, whichever base revision the run compares against.
+ */
+export function tasksFor(file: string, raw: string, only?: Set<number>): Task[] {
   const allowed = allowedQuotes(raw);
+  return docGroups(parseMdx(file, raw))
+    .map((group) => ({ file, group, report: only ? touched(group, only) : group, allowed }))
+    .filter((t) => t.report.length > 0);
+}
+
+/** A doc's titles and paragraphs in order, cut into request-sized groups. */
+export function docGroups(doc: Doc): Para[][] {
+  return batches([...titles(doc), ...paragraphs(doc)].sort((a, b) => a.line - b.line));
+}
+
+/** The flags a model's answer raises on the paragraphs this task reports on. */
+export function flagsFrom(answer: unknown[], t: Task): Flag[] {
   const flags: Flag[] = [];
-  for (const group of batches(paras)) {
-    for (const r of await ask(group)) {
-      const f = accept(r, file, group, allowed);
-      if (f && !flags.some((g) => g.line === f.line && norm(g.quote) === norm(f.quote))) flags.push(f);
-    }
+  for (const r of answer) {
+    const f = accept(r, t.file, t.group, t.allowed);
+    if (!f || !t.report.some((p) => p.line === f.line)) continue;
+    if (!flags.some((g) => g.line === f.line && norm(g.quote) === norm(f.quote))) flags.push(f);
   }
-  return flags.sort((a, b) => a.line - b.line);
+  return flags;
 }
 
 function git(args: string[]): string {
@@ -280,7 +306,7 @@ function defaultBase(): string {
 
 export async function main(argv: string[]): Promise<number> {
   let jobs: { file: string; only?: Set<number> }[] = [];
-  let concurrency = 4;
+  let concurrency = 8;
   let jsonOut: string | null = null;
   const files: string[] = [];
   let changed = false;
@@ -313,15 +339,15 @@ export async function main(argv: string[]): Promise<number> {
   }
 
   const all: Flag[] = [];
-  const queue = [...jobs];
+  const queue = jobs.flatMap((j) => tasksFor(j.file, readFileSync(j.file, "utf8"), j.only));
   let failed: string | null = null;
   await Promise.all(
     Array.from({ length: Math.max(1, concurrency) }, async () => {
-      for (let job = queue.shift(); job && !failed; job = queue.shift()) {
+      for (let task = queue.shift(); task && !failed; task = queue.shift()) {
         try {
-          all.push(...(await reviewFile(job.file, job.only)));
+          all.push(...flagsFrom(await ask(task.group), task));
         } catch (e) {
-          failed = `${job.file}: ${e instanceof Error ? e.message : String(e)}`;
+          failed = `${task.file}: ${e instanceof Error ? e.message : String(e)}`;
         }
       }
     }),

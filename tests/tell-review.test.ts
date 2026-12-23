@@ -6,7 +6,7 @@
  * the CI gate block a deploy for nothing.
  */
 import { describe, expect, test } from "bun:test";
-import { accept, allowedQuotes, batches, changedLines, main, paragraphs, titles, touched } from "../scripts/tell-review";
+import { accept, allowedQuotes, batches, changedLines, flagsFrom, main, paragraphs, tasksFor, titles, touched } from "../scripts/tell-review";
 import { factTokens, guard, layout, pinnedFor, splitMarker } from "../scripts/tell-fix";
 import { parseMdx } from "./lib/mdx";
 
@@ -145,6 +145,32 @@ describe("batches", () => {
     const b = batches(paras, 100);
     expect(b.map((g) => g.length)).toEqual([2, 2, 1]);
     expect(b.flat().map((p) => p.line)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  test("puts at most ten paragraphs in a request", () => {
+    const paras = Array.from({ length: 23 }, (_, i) => ({ line: i + 1, lines: [i + 1], text: "short" }));
+    expect(batches(paras).map((g) => g.length)).toEqual([10, 10, 3]);
+  });
+});
+
+describe("requests do not depend on the diff base", () => {
+  // Paragraph i sits on line 2i + 3, after three lines of frontmatter and a blank.
+  const raw = `---\ntitle: "A doc"\n---\n\n${Array.from({ length: 30 }, (_, i) => `Paragraph number ${i + 1} has enough words to review.`).join("\n\n")}\n`;
+  const lineOf = (n: number) => 2 * n + 3;
+
+  test("an edited paragraph is sent with the same neighbours whatever else changed", () => {
+    const alone = tasksFor("x.mdx", raw, new Set([lineOf(15)]));
+    const all = tasksFor("x.mdx", raw);
+    expect(alone).toHaveLength(1);
+    expect(alone[0]?.report.map((p) => p.line)).toEqual([lineOf(15)]);
+    expect(alone[0]?.group.length).toBe(10);
+    expect(all.map((t) => t.group)).toContainEqual(alone[0]!.group);
+  });
+
+  test("a flag on an unedited neighbour does not block the push", () => {
+    const [task] = tasksFor("x.mdx", raw, new Set([lineOf(15)]));
+    const flag = (n: number) => ({ line: lineOf(n), kind: "aphorism", quote: `Paragraph number ${n} has enough`, rewrite: "" });
+    expect(flagsFrom([flag(14), flag(15), flag(15)], task!).map((f) => f.line)).toEqual([lineOf(15)]);
   });
 });
 
