@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { inspectBuiltDocs } from "./lib/corpus";
@@ -189,7 +189,20 @@ test("the Astro build gate reads quoted slugs and commented draft flags from sou
   });
 });
 
-test("two raw output files sharing one canonical identity are counted and diagnosed", () => {
+// APFS on macOS treats the NFC and NFD spellings of a name as one file, so the
+// two artifacts below cannot both exist there.
+function foldsNormalization(): boolean {
+  const dir = mkdtempSync(join(tmpdir(), "lexicanum-nfd-"));
+  try {
+    writeFileSync(join(dir, "e\u0301"), "");
+    writeFileSync(join(dir, "\u00e9"), "");
+    return readdirSync(dir).length === 1;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test.skipIf(foldsNormalization())("two raw output files sharing one canonical identity are counted and diagnosed", () => {
   // The same route spelled NFC and NFD: two physical artifacts on disk,
   // one canonical identity. The count keeps both; the collision names the
   // route so a stray artifact is visible instead of folded away.
