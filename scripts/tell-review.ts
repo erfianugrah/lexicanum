@@ -8,7 +8,8 @@
  *                                               HEAD; working tree included)
  *
  * Exit 0: no flags. Exit 1: flags (the CI job blocks the deploy on this).
- * Exit 2: the model could not be asked or answered garbage - fail closed.
+ * Exit 2: the model could not be asked or answered garbage, or no file and no
+ * --changed was given - fail closed.
  *
  * The regex rows in tests/lib/mdx.ts (LLM_MARKERS) catch words and fixed
  * phrases inside the build. This catches the shapes a regex cannot decide -
@@ -277,14 +278,16 @@ function defaultBase(): string {
   return p.exitCode === 0 ? p.stdout.toString().trim() : "HEAD";
 }
 
-async function main(argv: string[]): Promise<number> {
+export async function main(argv: string[]): Promise<number> {
   let jobs: { file: string; only?: Set<number> }[] = [];
   let concurrency = 4;
   let jsonOut: string | null = null;
   const files: string[] = [];
+  let changed = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] ?? "";
     if (a === "--changed") {
+      changed = true;
       // Default to what CI will review: everything not yet on the upstream
       // branch. HEAD alone missed unpushed commits and a push failed on them.
       const rev = argv[i + 1] && !argv[i + 1]?.startsWith("-") ? argv[++i] : defaultBase();
@@ -300,6 +303,10 @@ async function main(argv: string[]): Promise<number> {
     } else files.push(a);
   }
   jobs = jobs.concat(files.map((file) => ({ file })));
+  if (!jobs.length && !changed) {
+    console.error("tell-review: nothing was reviewed: pass --changed [REV] or the files to check");
+    return 2;
+  }
   if (!jobs.length) {
     console.error("tell-review: no docs to review");
     return 0;

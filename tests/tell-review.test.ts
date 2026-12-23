@@ -6,7 +6,7 @@
  * the CI gate block a deploy for nothing.
  */
 import { describe, expect, test } from "bun:test";
-import { accept, allowedQuotes, batches, changedLines, paragraphs, titles, touched } from "../scripts/tell-review";
+import { accept, allowedQuotes, batches, changedLines, main, paragraphs, titles, touched } from "../scripts/tell-review";
 import { factTokens, guard, layout, pinnedFor, splitMarker } from "../scripts/tell-fix";
 import { parseMdx } from "./lib/mdx";
 
@@ -220,4 +220,10 @@ describe("titles", () => {
       { line: 2, lines: [2], text: "Title: T" },
     ]);
   });
+});
+
+// A bare run on 2026-12-23 exited 0 having read nothing, was taken for a pass,
+// and CI then flagged the pushed heading.
+test("a run told to review nothing is a usage error, not a pass", async () => {
+  expect(await main([])).toBe(2);
 });
