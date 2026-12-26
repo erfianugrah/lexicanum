@@ -1198,10 +1198,9 @@ export const pins: Pin[] = [
     mustContain: [
       "269 repositories",
       "206 push mirrors",
-      // Current versions since the 2026-11-19 server patch (17.0.1 -> 17.0.2;
-      // 16.0.7 -> 17.0.1 on 2026-11-17) and the postgres pin to 18.7.
-      "17.0.2-rootless",
-      "PostgreSQL | `postgres:18.7-alpine`",
+      // Versions in the compose file, re-checked 2026-12-26.
+      "17.0.4-rootless",
+      "PostgreSQL | `postgres:19.0-alpine`",
       "capacity 4",
       "Silo",
       "effectively root on the router",
@@ -1256,7 +1255,7 @@ export const pins: Pin[] = [
       "402, unresolved 0",
       // Vault stores: name-glob expansion and the opt-in cost note.
       "registering the whole vault is opt-in",
-      "`rbw:` is read-only to `secretctl set`",
+      "`secretctl set` writes `rbw:` items",
     ],
     mustNotContain: [
       // `uci:` is a supported scheme, not a registered store on this fleet -
@@ -1332,7 +1331,7 @@ export const pins: Pin[] = [
       "RUNNER_CONFIG_REV",
       "does not survive the next deploy",
       "capacity 4",
-      "stop_grace_period: 15m",
+      "stop_grace_period: 5m",
       "effectively root on the router",
       "3-day TTL (time to live) and a 10 GiB cap",
     ],

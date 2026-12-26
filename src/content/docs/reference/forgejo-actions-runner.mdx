@@ -1,24 +1,24 @@
 ---
 title: "The Forgejo Actions runner: build and lifecycle"
-description: How the self-hosted Forgejo Actions runner on the edge router is built from a regenerated config template, how a job container gets host Docker access, and the timers and incidents that shaped its capacity, cache and restart posture.
+description: How the self-hosted Forgejo Actions runner on the edge router is built from a regenerated config template, how a job container gets Docker access on a CI-only daemon, and the timers and incidents that shaped its capacity, cache and restart posture.
 author: Erfi Anugrah
 category: forge
 ---
 
 import { Aside } from "@astrojs/starlight/components";
 
-The Forgejo Actions runner is the container that polls Forgejo for CI (continuous integration) tasks over the forge's bridge network and executes each one as an ephemeral Docker container on the router's own Docker daemon, under two labels - `ubuntu-latest` and `ubuntu-22.04` - both mapped to `ghcr.io/catthehacker/ubuntu:act-22.04`. This reference is for anyone changing the runner's config, capacity, Docker access, cache policy, or restart behaviour: the pieces [the whole-stack forge reference](/reference/self-hosted-forgejo-router/) names but does not cover in depth. To change a workflow itself, follow [porting a GitHub Actions workflow to Forgejo Actions](/guides/porting-github-actions-to-forgejo/).
+The Forgejo Actions runner is the container that polls Forgejo for CI (continuous integration) tasks over the forge's bridge network and executes each one as an ephemeral Docker container on a CI-only Docker daemon on the router, under three labels - `ubuntu-latest`, `ubuntu-22.04` and `router` - all mapped to `ghcr.io/catthehacker/ubuntu:act-22.04`. A second, smaller runner on the storage host has taken jobs since 2026-11-26; this page is about the router one. This reference is for anyone changing the runner's config, capacity, Docker access, cache policy, or restart behaviour: the pieces [the whole-stack forge reference](/reference/self-hosted-forgejo-router/) names but does not cover in depth. To change a workflow itself, follow [porting a GitHub Actions workflow to Forgejo Actions](/guides/porting-github-actions-to-forgejo/).
 
-Live rows below (marked LIVE) come from a probe run against the router on 2026-09-29: `docker inspect forgejo-runner` and `systemctl show` on the runner's four related timers. Config rows come from the compose file's runner service and seed container, and from the router's NixOS config, at their pinned commits.
+Live rows below (marked LIVE, or dated 2026-09-29) come from a probe run against the router on 2026-09-29: `docker inspect forgejo-runner` and `systemctl show` on the runner's four related timers. Config rows come from the compose file's runner service and seed container, and from the router's NixOS config, re-read on 2026-12-26.
 
 ## TL;DR
 
-- The runner container polls Forgejo for tasks over the forge bridge network and runs each job as an ephemeral container on the router's own Docker daemon, under two labels - `ubuntu-latest` and `ubuntu-22.04` - both mapped to `ghcr.io/catthehacker/ubuntu:act-22.04`.
+- The runner container polls Forgejo for tasks over the forge bridge network and runs each job as an ephemeral container on a CI-only Docker daemon with bounded storage, under three labels - `ubuntu-latest`, `ubuntu-22.04` and `router`.
 - A one-shot seed container regenerates `/data/config.yml` from `forgejo-runner generate-config` on every deploy, then applies a fixed set of `sed` edits and appends the `server.connections` block. Hand edits to the live file do not survive the next deploy.
-- `RUNNER_CONFIG_REV`, currently `3`, has no meaning to the runner itself; its only job is to force `docker compose up` to recreate the container, because the daemon reads `config.yml` only once, at process start.
-- Job containers are forced onto the forge's own bridge network, instead of act's default per-workflow bridge, via a `sed` on `container.network` plus an `--add-host` fallback pinning the forge's bridge address in every job container's `/etc/hosts`.
-- The actions cache is pinned to `/data/cache` on the runner's volume.
-- The runner service carries `stop_grace_period: 15m`, overriding Compose's 10-second default, so a running job gets fifteen minutes to finish before a stop or redeploy kills the daemon.
+- `RUNNER_CONFIG_REV`, `7` on 2026-12-26, has no meaning to the runner itself; its only job is to force `docker compose up` to recreate the container, because the daemon reads `config.yml` only once, at process start.
+- Job containers are forced onto one named network, `forgejo_forgejo` (the same name on both daemons), instead of act's default per-workflow bridge, via a `sed` on `container.network` plus an `--add-host` fallback pinning the forge's bridge address in every job container's `/etc/hosts`.
+- The actions cache is pinned to `/data/cache`, a bind mount from the CI daemon's bounded filesystem.
+- The runner service carries `stop_grace_period: 5m`, overriding Compose's 10-second default, so a running job gets five minutes to finish before a redeploy kills the daemon.
 
 ## Topology
 
@@ -38,16 +38,16 @@ digraph {
 
   subgraph cluster_job {
     label="job container (per task)"; style=rounded; fontsize=12; margin=12;
-    job [label="ubuntu-latest /\nubuntu-22.04\nghcr.io/catthehacker/ubuntu:act-22.04"];
+    job [label="ubuntu-latest /\nubuntu-22.04 / router\nghcr.io/catthehacker/ubuntu:act-22.04"];
   }
 
-  hostsock [label="host Docker socket", shape=cylinder];
+  cisock [label="CI daemon\nDocker socket", shape=cylinder];
   cache [label="/data/cache", shape=cylinder];
 
   daemon -> forgejo [label="poll tasks\n(forge bridge)"];
-  daemon -> job [label="spawn, up to 4 at once"];
-  job -> forgejo [label="git fetch\n(forge bridge + --add-host)"];
-  job -> hostsock [label="automount +\nprivileged"];
+  daemon -> job [label="spawn on the CI daemon,\nup to 4 at once"];
+  job -> forgejo [label="git fetch\n(firewall accept + --add-host)"];
+  job -> cisock [label="socket +\nprivileged"];
   daemon -> cache [label="actions cache"];
 }
 ```
@@ -56,11 +56,11 @@ The same thing in list form:
 
 1. The runner daemon polls Forgejo for tasks over the forge bridge network, waiting for the forge's health endpoint to pass before it starts, and authenticates with a token written to a mode-0600 file at container start.
 2. Capacity 4 lets it run up to four job containers at once.
-3. Each job container runs one of two labels, `ubuntu-latest` or `ubuntu-22.04`, both the image `ghcr.io/catthehacker/ubuntu:act-22.04`.
-4. Job containers join the forge bridge network directly, plus an `--add-host` fallback, so they can reach Forgejo even though act's default per-workflow bridge network is isolated from it.
-5. Job containers get the host Docker socket automounted and run privileged, which makes workflow code effectively root on the router - accepted here because this is a single-user, trusted-repos-only instance.
-6. Privileged mode sits on top of automount so that jobs needing their own Docker daemon (for example, ones whose tests use testcontainers-style bind mounts or published ports) can start one, rather than reusing the shared host socket for those operations.
-7. The runner writes its actions cache to `/data/cache` on its persistent volume.
+3. Each job container runs under one of three labels, `ubuntu-latest`, `ubuntu-22.04` or `router`, all the image `ghcr.io/catthehacker/ubuntu:act-22.04`. Only this runner carries `router`, for jobs that need something only the router reaches.
+4. Job containers join the CI daemon's `forgejo_forgejo` network, plus an `--add-host` fallback, and reach Forgejo across the two bridges through firewall rules that name each port.
+5. Job containers get the CI daemon's Docker socket and run privileged, which makes workflow code effectively root on the router - accepted here because this is a single-user, trusted-repos-only instance.
+6. Privileged mode sits on top of the socket so that jobs needing their own Docker daemon (for example, ones whose tests use testcontainers-style bind mounts or published ports) can start one.
+7. The runner writes its actions cache to `/data/cache`, on the CI daemon's filesystem.
 
 ## Which do I pick
 
@@ -69,7 +69,7 @@ Forgejo documents three ways a job container can reach Docker.[^fj-docker-access
 | Docker access mode | What it buys | Cost | This runner |
 |---|---|---|---|
 | No access (`docker_host: "-"`, the default) | Nothing extra to secure | A job cannot build or run containers at all | Not used |
-| Host-socket automount (`docker_host: "automount"`) | The simplest way for a job to build and run containers[^fj-docker-access] | "No security isolation"[^fj-docker-access] - a job container is root on the host[^fj-actions-sec] | Used, plus `privileged: true` |
+| A daemon socket handed to jobs (`docker_host: "automount"`, or a socket path) | The simplest way for a job to build and run containers[^fj-docker-access] | "No security isolation"[^fj-docker-access] - a job container is root on the host[^fj-actions-sec] | Used, with an explicit CI-daemon socket, plus `privileged: true` |
 | Docker-in-Docker (an isolated daemon reachable over TCP (Transmission Control Protocol)) | Jobs get their own daemon, no host access | Its own duplicated image storage, and containers within that instance stay visible to each other | Not used |
 
 ## Seed-generated config
@@ -78,7 +78,7 @@ A one-shot seed container regenerates `/data/config.yml` on every deploy: it run
 
 Editing `/data/config.yml` directly on the running instance does not survive the next deploy; the seed overwrites it from the template every time. Any change has to go into the seed script instead.
 
-The runner service also carries an environment variable, `RUNNER_CONFIG_REV`, presently `3`. The runner daemon does not read it; each seed edit bumps it, which changes the container's declared environment and makes `docker compose up` recreate the container. That recreation is necessary because the runner daemon reads `config.yml` only once, at process start; without a reason to recreate the container, a config edit applied by a fresh seed run would sit on disk unread until the next unrelated restart.
+The runner service also carries an environment variable, `RUNNER_CONFIG_REV`, `7` on 2026-12-26. The runner daemon does not read it; each seed edit bumps it, which changes the container's declared environment and makes `docker compose up` recreate the container. That recreation is necessary because the runner daemon reads `config.yml` only once, at process start; without a reason to recreate the container, a config edit applied by a fresh seed run would sit on disk unread until the next unrelated restart.
 
 ## Identity: UI-created runner, token file
 
@@ -92,39 +92,37 @@ This identity scheme is also what a 2026-09-24 outage turned on. The runner was 
 
 Runner capacity - concurrent jobs - is 4, set by a `sed` changing the generated default. Forgejo's own runner-configuration reference documents the label format (`<name>:<type>://<default-image>`) and a separate cache section for the runner's built-in actions-cache server, but does not itself state a numeric capacity default; this instance treats the generated default as `1` and raises it.[^fj-runner-config] Capacity 4 was chosen because the edge router's CPU (central processing unit) is the strongest machine in the operator's lab, which the operator's own compose comments call out as suiting a CI runner.
 
-Job containers are forced onto the forge's own bridge network - instead of act's default, isolated per-workflow bridge - via a `sed` on the generated `container.network` setting, plus a belt-and-braces `--add-host` entry pinning the forge container's bridge address in every job container's `/etc/hosts`. Forgejo's security guidance explains why both are needed: the default `container.network` isolates job containers from each other and from the host per job, and switching to a named custom network removes isolation between job containers, though not from the host.[^fj-actions-sec] Isolation between job containers is a trade this instance already accepts given the automount and privileged posture below; isolation from the forge is what the network pin exists to remove.
+Job containers are forced onto one named network - instead of act's default, isolated per-workflow bridge - via a `sed` on the generated `container.network` setting, plus a belt-and-braces `--add-host` entry pinning the forge container's bridge address in every job container's `/etc/hosts`. Since 2026-11-12 that network lives on the CI daemon and is a different bridge from the forge's, so reaching Forgejo also takes firewall rules. Forgejo's security guidance explains the pin: the default `container.network` isolates job containers from each other and from the host per job, and switching to a named custom network removes isolation between job containers, though not from the host.[^fj-actions-sec] Isolation between job containers is a trade this instance already accepts given the socket and privileged posture below; isolation from the forge is what the network pin was added to remove.
 
 The pin exists because of an incident. On 2026-08-23, job containers landed on act's default, per-workflow bridge network, which Docker's inter-bridge isolation blocked from reaching the forge container; `git fetch` against the forge timed out. `container.network` was pinned to the forge bridge so every job joins it directly, with the `--add-host` fallback as a second line of defence.
 
-## Docker access: automount and privileged
+## Docker access: the CI daemon socket and privileged
 
-<Aside type="note" title="Changed 2026-11-12">
-  Jobs now run on a separate CI-only Docker daemon with bounded storage, and `docker_host` names that daemon's socket explicitly instead of `automount`. With two daemons, `automount` handed jobs the host path of the main daemon's socket, so builds inside jobs landed on the wrong daemon. The trust trade-off below is unchanged: jobs still get a Docker socket and run privileged. Details on [A full disk took DHCP (Dynamic Host Configuration Protocol) down](/reference/ci-docker-isolation-dhcp-outage/).
-</Aside>
+Jobs run on a separate CI-only Docker daemon whose data-root is a fixed-size filesystem, and `container.docker_host` names that daemon's socket. Until 2026-11-12 the setting was `automount` against the router's main daemon. With two daemons, `automount` handed jobs the host path of the main daemon's socket, so builds inside jobs landed on the wrong daemon. Details on [A full disk took DHCP (Dynamic Host Configuration Protocol) down](/reference/ci-docker-isolation-dhcp-outage/).
 
-Job containers get the host's Docker socket automounted (`container.docker_host: automount`) and run with `container.privileged: true`. Both are runner-config settings applied by the seed, not upstream defaults. Forgejo's own framing of Actions is direct about the risk this carries: "Forgejo Runner performs remote code execution. That poses significant security threats for the host and network that it operates upon."[^fj-actions] Its security guidance is equally direct about `privileged`: setting it to `true` lets a job container operate as root on the runner machine, compromising the confidentiality, integrity and availability of the host.[^fj-actions-sec] Because job containers here share the host socket and also run privileged, workflow code on this runner is effectively root on the router: any job can start containers on the router with arbitrary bind mounts. That is a published, user-accepted posture for a single-user, trusted-repos-only instance - not a sandboxed CI runner.
+Jobs also run with `container.privileged: true`. Both are runner-config settings applied by the seed, not upstream defaults. Forgejo's own framing of Actions is direct about the risk this carries: "Forgejo Runner performs remote code execution. That poses significant security threats for the host and network that it operates upon."[^fj-actions] Its security guidance is equally direct about `privileged`: setting it to `true` lets a job container operate as root on the runner machine, compromising the confidentiality, integrity and availability of the host.[^fj-actions-sec] Because job containers here get a daemon socket and also run privileged, workflow code on this runner is effectively root on the router. That is a published, user-accepted posture for a single-user, trusted-repos-only instance - not a sandboxed CI runner.
 
-`privileged: true` was added after automount already existed, for a narrower reason than "more access": some CI jobs bind-mount the workspace or dial published ports on localhost, and that only resolves correctly if the job starts its own private Docker daemon - its own `vfs` storage driver, its own socket, a `DOCKER_HOST` override - rather than reusing the shared host socket for those operations (for example, jobs whose tests use testcontainers). Privileged mode is what lets a job start that private daemon; it adds no new trust boundary beyond what automount already grants, since a job with the host socket can already do anything automount permits.
+`privileged: true` was added after the socket was already handed to jobs, for a narrower reason than "more access": some CI jobs bind-mount the workspace or dial published ports on localhost, and that only resolves correctly if the job starts its own private Docker daemon - its own `vfs` storage driver, its own socket, a `DOCKER_HOST` override - rather than reusing the shared socket for those operations (for example, jobs whose tests use testcontainers). Privileged mode is what lets a job start that private daemon; it adds no new trust boundary beyond what the socket already grants.
 
 ## Cache: directory, prune timer, and a second cache that had none
 
-The runner's actions cache directory is pinned explicitly to `/data/cache` on the runner's persistent volume; the generated default is an implicit, less predictable location on the same volume.
+The runner's actions cache directory is pinned explicitly to `/data/cache`; the generated default is an implicit, less predictable location. Since November 2026 that path is a bind mount from the CI daemon's bounded filesystem (it was on the runner's persistent volume), and the runner fails to start if that filesystem is missing.
 
-A nightly router timer, `forgejo-cache-prune.timer`, prunes that directory to a 3-day TTL (time to live) and a 10 GiB cap, and separately deletes cached Actions checkouts older than 30 days. The runner container is stopped for the duration of the prune - it holds an exclusive lock on the cache's index file - and started again afterward even if the prune step itself fails. Confirmed live on 2026-09-29 via `systemctl show forgejo-cache-prune.timer`: scheduled 02:55, last fired 2026-09-29T02:55:12+08, next due 2026-09-30T02:55. The nix comment above this service still describes the previous policy (a 14-day TTL and a 20 GiB cap); the `ExecStart` flags carry the tightened values and are the live behaviour.
+A nightly router timer, `forgejo-cache-prune.timer`, prunes that directory to a 3-day TTL (time to live) and a 10 GiB cap, and separately deletes cached Actions checkouts older than 30 days. The runner container is stopped for the duration of the prune - it holds an exclusive lock on the cache's index file - and started again afterward even if the prune step itself fails. Confirmed live on 2026-09-29 via `systemctl show forgejo-cache-prune.timer`: scheduled 02:55, last fired 2026-09-29T02:55:12+08, next due 2026-09-30T02:55. On 2026-09-29 the nix comment above this service still described the previous policy (a 14-day TTL and a 20 GiB cap); it had been corrected by 2026-12-26.
 
 A second, independent cache exists for CI image builds: the shared BuildKit builder's layer cache. It had no garbage collection at all and had grown to about 26 GB before a fix landed on 2026-09-28. The fix adds a BuildKit GC (garbage collection) policy, passed as `config-inline` to `setup-buildx-action`, at every workflow that builds images: `[worker.oci] gc = true` plus two `[[worker.oci.gcpolicy]]` stanzas, one keeping up to 10 GB for 72 hours and a fallback keeping up to 15 GB regardless of age. This runs inside the builder process itself, so no separate timer is needed for it. The same rollout also tightened the actions-cache prune above from its previous 14-day/20 GiB policy to the current 3-day/10 GiB one.
 
 ## Lifecycle: grace period, reapers, and the liveness restart
 
-The runner service carries `stop_grace_period: 15m`, overriding Compose's 10-second default: a running job gets fifteen minutes to finish before a stop or redeploy kills the daemon. That period was set after Docker's 10-second default SIGKILLed the runner mid-job during deploys and restarts on 2026-09-23/24, orphaning job containers that the runner's own cleanup never reaches - the runner has no startup scan for stale containers.
+The runner service carries `stop_grace_period: 5m`, overriding Compose's 10-second default: a running job gets five minutes to finish before a redeploy kills the daemon. A grace period was added after Docker's 10-second default SIGKILLed the runner mid-job during deploys and restarts on 2026-09-23/24, orphaning job containers that the runner's own cleanup never reaches - the runner has no startup scan for stale containers. It was 15 minutes until 2026-11-13, when a long job held a redeploy past its timeout and left the forge down for about 12 minutes. The nightly timers pass their own 15-minute stop timeout.
 
 An hourly router timer, `forgejo-reap-orphans.timer`, is the safety net for whatever still leaks past that grace period: it removes any `FORGEJO-ACTIONS-TASK-*` container whose task row in Postgres is no longer waiting or running, and which stopped (or, if its task row is missing, was created) more than a grace period - default 10 minutes - ago. It never touches a container tied to a waiting or running task. Confirmed live 2026-09-29: hourly, last fired 08:00:24 +08.
 
-A daily timer, `forgejo-runner-restart.timer`, restarts the runner container unconditionally at 03:00, with up to five minutes of randomised delay. The reason is that the runner's task-fetch loop stops permanently after it loses its connection to the forge - for example, after the forge container itself restarts - and does not recover on its own. Live `docker inspect` of the runner container on 2026-09-29 confirms the effect: `RestartCount=0`, started 2026-09-28T19:04:22Z (2026-09-29 03:04:22+08, matching the timer's last trigger), memory limit 2147483648 bytes (2048 MiB), CPU limit 4.0, configured stop timeout 900 seconds - matching the fifteen-minute grace period above.
+A daily timer, `forgejo-runner-restart.timer`, restarts the runner container at 03:00, with up to five minutes of randomised delay. Since 2026-12-07 it first waits up to three hours for the CI daemon to hold no job container, and skips that day's restart if it never does. The reason for the restart is that the runner's task-fetch loop stops permanently after it loses its connection to the forge - for example, after the forge container itself restarts - and does not recover on its own. On 2026-09-29 `docker inspect` of the runner container showed `RestartCount=0`, started 2026-09-28T19:04:22Z (2026-09-29 03:04:22+08, matching the timer's last trigger), memory limit 2147483648 bytes (2048 MiB), CPU limit 4.0, configured stop timeout 900 seconds. The memory limit is 6144M since 2026-11-16: the runner hosts the Actions cache server, and two large cache uploads at once OOM-killed (out of memory) it at 2 GB.
 
 A related hourly timer, `buildx-builder-sweeper.timer`, removes leaked BuildKit builder containers and their state volumes once they are more than six hours old, skipping the sweep entirely while any job container is running; it never matches the one shared, persistent builder used by CI. Confirmed live: hourly, last fired 08:00:24+08.
 
-Runner and server versions are pinned close together on purpose: the runner image is `data.forgejo.org/forgejo/runner:13.2.1` against a Forgejo server at 17.0.2 (the runner carried over unchanged through the November 2026 server upgrades from 16.0.7), after an earlier mismatch - runner 13.0.0 against the same 16.0.5 server - caused a silent hang on 2026-09-21: the runner fetched a task and logged it, then the job worker vanished with no panic, no job container, 0% CPU, and no worker visible in a goroutine dump. Dispatch of later tasks stopped until the runner was upgraded to 13.2.0; the policy since then is to keep server and runner patch levels close.
+Runner and server versions are pinned close together on purpose: the runner image is `data.forgejo.org/forgejo/runner:13.3.0` against a Forgejo server at 17.0.4 (re-checked 2026-12-26), after an earlier mismatch - runner 13.0.0 against the same 16.0.5 server - caused a silent hang on 2026-09-21: the runner fetched a task and logged it, then the job worker vanished with no panic, no job container, 0% CPU, and no worker visible in a goroutine dump. Dispatch of later tasks stopped until the runner was upgraded to 13.2.0; the policy since then is to keep server and runner patch levels close.
 
 ## Decision guide
 
@@ -141,8 +139,8 @@ digraph {
 
   none [label="No Docker access\n(the default)"];
   dind [label="Docker-in-Docker\n(isolated daemon over TCP)"];
-  automount [label="Host-socket automount"];
-  privileged [label="Automount + privileged\n(this runner)"];
+  automount [label="Daemon socket"];
+  privileged [label="Daemon socket + privileged\n(this runner)"];
 
   q1 -> none [label="no"];
   q1 -> q2 [label="yes"];
@@ -156,11 +154,11 @@ digraph {
 In list form:
 
 1. If no job needs to build or run containers, leave Docker access at the default - nothing extra to secure.
-2. If some job does, and this runner ever executes untrusted or fork-PR (pull request) code, isolate with Docker-in-Docker instead of the host socket - it costs its own image storage, but it does not hand out host access.
-3. If every repo on the runner is trusted and no job needs a private daemon of its own, host-socket automount alone is enough.
-4. If a trusted job also bind-mounts the workspace or dials published ports on localhost, add `privileged: true` on top of automount, as this runner does - it grants no access beyond what automount already gave, and it is what lets the job run its own dockerd for those operations.
+2. If some job does, and this runner ever executes untrusted or fork-PR (pull request) code, isolate with Docker-in-Docker instead of a daemon socket - it costs its own image storage, but it does not hand out host access.
+3. If every repo on the runner is trusted and no job needs a private daemon of its own, handing jobs a daemon socket alone is enough.
+4. If a trusted job also bind-mounts the workspace or dials published ports on localhost, add `privileged: true` on top of the socket, as this runner does - it grants no access beyond what the socket already gave, and it is what lets the job run its own dockerd for those operations.
 
-Capacity is a separate knob from Docker access, and it trades off against the same host: four concurrent job containers here share one CPU limit, one memory limit, and one actions-cache lock, so the nightly prune stops the whole runner rather than one job. Capacity 4 was set because the router's CPU is the strongest machine available for it (see above); a runner on a smaller or more contended host would want a lower number, since Forgejo's own configuration reference does not publish a numeric default to raise from.[^fj-runner-config]
+Capacity is a separate knob from Docker access, and it trades off against the same host: the four concurrent job containers here share the CI daemon's CPU and memory ceiling and one actions cache, so the nightly prune stops the whole runner rather than one job. Capacity 4 was set because the router's CPU is the strongest machine available for it (see above); a runner on a smaller or more contended host would want a lower number, since Forgejo's own configuration reference does not publish a numeric default to raise from.[^fj-runner-config]
 
 ## Incidents that shaped this runner
 
@@ -168,7 +166,7 @@ Capacity is a separate knob from Docker access, and it trades off against the sa
 |---|---|---|
 | 2026-08-23 | Job containers landed on act's default, per-workflow bridge network, which Docker's inter-bridge isolation blocked from reaching the forge container; `git fetch` against the forge timed out. | `container.network` pinned to the forge bridge, so every job joins it directly, plus an `--add-host` fallback. |
 | 2026-09-21 | Runner 13.0.0 against server 16.0.5: the runner fetched a task and logged it, then the job worker vanished with no panic, no job container, 0% CPU, and no worker visible in a goroutine dump; dispatch of later tasks stopped. | Upgraded the runner image to 13.2.0; policy since then is to keep server and runner patch levels close. |
-| 2026-09-23/24 | Docker's 10-second default stop timeout SIGKILLed the runner mid-job during deploys and restarts, orphaning job containers that the runner's own cleanup never reaches. | `stop_grace_period: 15m` on the runner service bounds the common case; an hourly reaper is the safety net for anything that still leaks past it. |
+| 2026-09-23/24 | Docker's 10-second default stop timeout SIGKILLed the runner mid-job during deploys and restarts, orphaning job containers that the runner's own cleanup never reaches. | A stop grace period on the runner service (15 minutes then, 5 since 2026-11-13) bounds the common case; an hourly reaper is the safety net for anything that still leaks past it. |
 | 2026-09-24 | The runner was down for roughly two hours twenty minutes because a rotated runner token was not a Forgejo-issued runner token at all. | Created the runner fresh in the admin UI and supplied its real token; confirmed by the next CI runs going green. |
 | 2026-09-28 | A second, unrelated cache - the CI image-build layer cache on the shared BuildKit builder - had no garbage collection and had grown to about 26 GB. | Added a BuildKit GC policy to every image-building workflow; also tightened the runner's own actions-cache prune from a 14-day/20 GiB policy to 3 days/10 GiB. |
 
