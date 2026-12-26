@@ -144,9 +144,9 @@ export const pins: Pin[] = [
       // Create-time-only constraint. Read as "IPv6 unsupported" it costs an
       // endpoint replacement and a DNS event for every private client.
       "Build it dualstack from the start",
-      // The finding that makes the association a permanent manual step. If this
-      // softens, the guide's ops-procedure framing stops being justified.
-      "reject personal access tokens (PATs) categorically",
+      // Preserve the dashboard measurement without applying it to public v2.
+      "The dashboard result applies only to the dashboard endpoints.",
+      "The public v2 Management API lists a separate set of routes:",
     ],
     mustNotContain: [
       // Shipped, and wrong in the worst way: it agreed with the published
