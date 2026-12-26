@@ -212,6 +212,18 @@ describe("cross-document", () => {
     expect(bad).toEqual([]);
   });
 
+  test("every category with docs has a featured doc", () => {
+    // The homepage draws cards only for `featured: true` docs, so a category
+    // without one shows a bare heading above its collapsed list.
+    const published = docs.filter((d) => !d.isDraft);
+    const categories = [...new Set(published.map((d) => d.frontmatter.category).filter(Boolean))];
+    expect(categories.length).toBeGreaterThan(5);
+    const bare = categories.filter(
+      (c) => !published.some((d) => d.frontmatter.category === c && String(d.frontmatter.featured) === "true"),
+    );
+    expect(bare).toEqual([]);
+  });
+
   test("every non-draft doc appears in the generated sidebar", () => {
     // The sidebar is derived from frontmatter (src/lib/taxonomy.mjs): a doc
     // missing a category, or carrying an unknown one, throws in the generator
