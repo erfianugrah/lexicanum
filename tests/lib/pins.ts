@@ -1572,9 +1572,9 @@ export const pins: Pin[] = [
       // The live job-logs-endpoint check on this site's own repo, checked
       // this session - the reason the logs-over-API runbook is not a guess.
       "GET /api/v1/repos/erfi/lexicanum/actions/jobs/6532/logs",
-      // The grace period that fixed the orphaned-container incident; easy to
-      // quote as a different duration later.
-      "stop_grace_period: 15m",
+      // The current grace period (15m until 2026-11-13); easy to quote as the
+      // old duration later.
+      "stop_grace_period: 5m",
       // The one absolute rule in the repo_unit runbook - it must survive
       // any future trim of that section.
       "Never insert a `repo_unit` row by hand for any reason",
