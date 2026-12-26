@@ -25,6 +25,7 @@ test.each(cases)("scaffold round trips $title / $description", ({ title, descrip
   expect(parse(rawFrontmatter)).toMatchObject(expected);
   expect(frontmatter).toMatchObject(expected);
   expect(content).toContain("## Step 1: N");
+  expect(content).toMatch(/^## File reference$/m);
 });
 
 test("reference scaffold omits group for an ungrouped category", () => {

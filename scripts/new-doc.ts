@@ -32,7 +32,7 @@ export function renderScaffold(
 
   const skeleton =
     type === "guide"
-      ? `\n\nWhat you will build, and the prerequisites.\n\n## Architecture overview\n\n## Step 1: N\n\n## Step 2: N\n\n## Verification\n\n## Gotchas and Lessons Learned\n`
+      ? `\n\nWhat you will build, and the prerequisites.\n\n## Architecture overview\n\n## Step 1: N\n\n## Step 2: N\n\n## Verification\n\n## Gotchas and Lessons Learned\n\n## File reference\n`
       : `\n\nWhat this is, in 1-2 sentences, and who it is for.\n\n**TL;DR:**\n\n## Overview\n\n## Decision guide\n`;
 
   return frontmatter + skeleton;
