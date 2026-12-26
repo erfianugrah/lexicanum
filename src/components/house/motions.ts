@@ -87,7 +87,7 @@ function scroller(part: Element): Element | undefined {
 }
 
 /** The main part also counts when the page scrolls for it: a content column
- *  beside a menu (withdrawn-hardware-subject). Another part does not, or every one would. */
+ *  beside a menu. Another part does not, or every one would. */
 const usable = (s: State, part: Element) =>
   scrolls(part) || (part.matches(s.mark.main) && scroller(part) !== undefined);
 

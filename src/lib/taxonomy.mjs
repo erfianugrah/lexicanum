@@ -86,7 +86,7 @@ export const TAXONOMY = [
   {
     id: "hardware",
     label: "Hardware design",
-    blurb: "The withdrawn-hardware-subject Hall-effect keyboard: PCB, case, firmware and ordering, plus QMK keymaps.",
+    blurb: "Hall-effect keyboard bring-up and programmable keymaps.",
   },
   {
     id: "reverse-engineering",
