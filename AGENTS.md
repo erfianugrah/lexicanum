@@ -68,13 +68,18 @@ is bypassed or broken. PRs get the gates only.
   `house sync`), `src/styles/house-starlight.css` (palette -> `--sl-*`,
   Starlight element styling, plus the generic kit rules: Newsreader serif
   prose, fluid 18 -> 20px at line height 1.6, category-hue wayfinding via `data-hue` attributes
-  mapped to `--house-hue-1` through `--house-hue-9` from
+  mapped to `--house-hue-1` through `--house-hue-11` from
   `src/house.categories.mjs`, the `house-kicker` page breadcrumb, and the
   full article-body clarity rules), and `src/styles/custom.css`
   (lexicanum-only: layout widths, homepage, diagrams, print, references).
   Components under `src/components/house/` (Header, SiteTitle, ThemeSelect,
   Footer, PageTitle, Sidebar, DiagramExpand) use the generic kit
-  conventions. DiagramExpand, loaded from `src/components/Head.astro`,
+  conventions. `Header.astro` loads `Keys.astro` for keyboard navigation;
+  `motions.ts` handles the key sequences. `g h` uses Astro's client-side
+  `import.meta.env.BASE_URL`, set from the Astro `base` configuration. The
+  site uses `/`. Run `scripts/ci/keys.py` against a served build for its
+  browser checks; the file's docstring gives the command.
+  DiagramExpand, loaded from `src/components/Head.astro`,
   makes a Graphviz diagram rendered below its intrinsic size zoom in
   place (click, ctrl+wheel or the ZOOM button; no overlay;
   `docs/research/2026-11-12-diagram-expand.md`). `src/lib/code-glue.mjs`
@@ -141,7 +146,10 @@ is bypassed or broken. PRs get the gates only.
   generated at config-load (`src/lib/taxonomy.mjs`);
   `src/components/TopicCards.astro` builds the homepage card grids from the
   docs collection when the homepage renders. The `docsSchema` enums derive
-  from `TAXONOMY`, so a category edit is `TAXONOMY`-only.
+  from `TAXONOMY`. Each category with published docs needs at least one
+  featured page (`tests/docs.test.ts`). If a new category exceeds the palette
+  size, extend the house hue palette, the social-card `HUES` list and the hue
+  wrap in `Sidebar.astro` and `PageTitle.astro` (`tests/og-card.test.ts`).
   To move a doc, rename the file, update internal links and add its old path
   to `aliases:`. Each alias redirects to that published doc's canonical route,
   including when the doc sets `slug:`. Use literal root-relative paths with a
@@ -156,10 +164,9 @@ is bypassed or broken. PRs get the gates only.
   Sidebar entries carry a Guide/Reference badge stamped from the folder.
   Order within a group is guides first, then optional `sidebar.order`, then
   title. The sidebar and redirects are computed at server start. A watcher
-  in `astro.config.mjs` requests a Vite restart when frontmatter changes.
-  If navigation remains stale, stop and restart `bun dev`.
-  Adding a CATEGORY is a deliberate edit to `TAXONOMY`, not something a doc
-  can invent.
+  in `astro.config.mjs` requests a Vite restart on doc changes, but the Vite
+  restart does not reload Astro's configuration. Stop and restart `bun dev`
+  to check changes to sidebar grouping or redirects.
 - A doc page shows a "Linked from" list when it has inbound doc links and
   a collapsed link graph when it has inbound or outbound doc links (docs in,
   the page, docs out; inline SVG rendered at build time with `@hpcc-js/wasm`).
@@ -238,10 +245,11 @@ title="Historical since YYYY-MM-DD">` (or "Superseded on ..." / "Out of date
 since ..." when the system still exists in another form) directly after the
 frontmatter, stating what replaced it, which parts still hold, and a link to
 the replacement doc once one exists. Remove `featured`/`blurb` so the homepage
-does not lead with it. A renamed tool (sbshift -> pgmig) is renamed in prose,
-with a one-time "named X until DATE" gloss; a heading whose slug changes
-keeps its old slug as an explicit `<a id="old-slug"></a>` under the new
-heading, pinned in `tests/pins.test.ts` `anchors`. A dated measurement table
+does not lead with it. If it was the category's only featured page, feature
+another published page in that category. A renamed tool (sbshift -> pgmig)
+is renamed in prose, with a one-time "named X until DATE" gloss; a heading
+whose slug changes keeps its old slug as an explicit `<a id="old-slug"></a>`
+under the new heading and adds it to `anchors` in `tests/lib/pins.ts`. A dated measurement table
 is not rewritten when the numbers move on: add a dated re-check row or a
 note beside it.
 
@@ -522,10 +530,11 @@ flag on its next review. Reword a real flag; clear a wrong one for that doc with
 `{/* tells-ok: <quote> */}` (does not render). The checker drops flags whose
 quote does not match eligible text or matches a clearance. A review error,
 including an unreachable model, fails the job (exit 2). The 2026-11-18 corpus
-sweep is in `docs/research/raw/2026-11-18-tell-sweep/`. To clear flags in bulk, use
-`sx OPENROUTER_API_KEY=OPENROUTER_API_KEY -- bun scripts/tell-fix.ts <docs>`:
-it rewrites only flagged paragraphs (`TELL_FIX_MODEL`, default
-`moonshotai/kimi-k3.1-pro`; the re-review uses `TELL_MODEL`). A non-empty
+sweep is in `docs/research/raw/2026-11-18-tell-sweep/`. For flagged body paragraphs, use
+`sx OPENROUTER_API_KEY=OPENROUTER_API_KEY -- bun scripts/tell-fix.ts <docs>`.
+The fixer neither rewrites nor counts title, heading or blurb flags as skipped.
+Edit those by hand and re-run `check:tells`. The rewrite model (`TELL_FIX_MODEL`, default
+`moonshotai/kimi-k3.1-pro`) is separate from the re-review model (`TELL_MODEL`). A non-empty
 rewrite must keep each matched number, code span, URL, link target and footnote
 reference the same number of times and add none. At least 60% of the original
 words must still occur in the rewrite. Every rewrite must preserve any `mustContain` pin
@@ -632,7 +641,7 @@ schedule or by opt-in. Check the output for:
     that verifies itself more than the corpus.
   - The parser they share is unit-tested in `tests/lib/mdx.test.ts` against the real
     defects that produced it - add a case there when you fix a new one. The phrasing
-    rules are a TABLE there (`LLM_MARKERS`), each row carrying the line it must flag
+    rules live in `LLM_MARKERS` in `tests/lib/mdx.ts`. Each row carries the line it must flag
     and, where a near-collision exists, the line it must not; the suite iterates the
     table, so a rule cannot be added without its cases and deleting a rule deletes
     them rather than leaving a passing test that guards nothing.

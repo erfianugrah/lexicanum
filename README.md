@@ -45,7 +45,8 @@ Run `bun run new` to scaffold a doc, or write the file by hand. The scaffold
 prompts for the document type, category, group where required, title, slug and
 description. The title and description are quoted YAML strings. The scaffold
 is eligible for publication by default; add `draft: true` to keep it unpublished.
-Follow `AGENTS.md` for the full section layout. The sidebar, redirects and
+Follow `AGENTS.md` for the full section layout, including a File reference in
+guides, and link to a new published doc from another page. The sidebar, redirects and
 homepage cards derive from frontmatter:
 
 ```yaml
@@ -73,11 +74,16 @@ aliases:                  # optional: old published URLs, emitted as redirects
   `slug:` destinations. An alias cannot share a canonical route with the
   homepage, a published doc or another alias. See `AGENTS.md` for the path
   and normalisation rules.
-- Adding a *category* is a deliberate edit to `TAXONOMY` in
-  `src/lib/taxonomy.mjs`; the schema enums derive from it.
+- Add categories in `TAXONOMY` in `src/lib/taxonomy.mjs`; the schema enums
+  derive from it. Each category with published docs needs a featured page.
+  If adding categories exceeds the hue palette, update it as described in
+  `AGENTS.md`.
 - The sidebar and redirects are computed at server start. A watcher requests
-  a Vite restart on frontmatter edits; if navigation remains stale, stop and
-  restart `bun dev`.
+  a Vite restart on doc changes. Stop and restart `bun dev` to check changes
+  to sidebar grouping or redirects.
+- Press `?` in the article to list keyboard shortcuts. `g h` goes to the site
+  root, using Astro's client-side `import.meta.env.BASE_URL` from the `base`
+  configuration. The site uses `/`.
 
 ## Commands
 
@@ -86,10 +92,14 @@ aliases:                  # optional: old published URLs, emitted as redirects
 | `bun install`            | Install dependencies                            |
 | `bun run new`            | Scaffold a new doc (frontmatter + skeleton)     |
 | `bun dev`                | Dev server at `localhost:4321`                  |
-| `bun run build`          | Test the corpus, build to `./dist/`, re-test the built output |
+| `bun run build`          | Type-check, test the corpus, build to `./dist/`, re-test the built output |
 | `bun test`               | Run the doc checks without building             |
 | `bun run verify:docs:links` | Opt-in external-link reachability check      |
 | `bun run deploy`         | Deploy via Wrangler, then request a zone cache purge |
+
+The identifier check needs the deployment's banned-term list. It reads
+`BANNED_IDENTIFIERS`, then the file at `BANNED_IDENTIFIERS_FILE` or
+`~/.config/lexicanum/banned-identifiers`. With no list the test fails.
 
 ### Deploy and cache purge
 
@@ -99,8 +109,9 @@ To purge the entire zone as well, enable `purge_zone` when manually dispatching
 Build and Deploy. The host purge still runs if the requested zone purge fails.
 Either purge failure fails the purge job without changing the publication result.
 
-For a local deploy, `bun run deploy` runs the zone purge after Wrangler publishes
-and exits nonzero if the purge fails or credentials are missing.
+For a local deploy, build first. `bun run deploy` publishes the existing
+`dist/`, runs the zone purge and exits nonzero if the purge fails or
+credentials are missing.
 
 Purge script modes and environment variables:
 
