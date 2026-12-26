@@ -160,7 +160,9 @@ an unsafe path, a hidden index entry, an unclean checkout or a shared object
 store stops the run before staging. The list checks literal strings, so review
 for private context and identifying images as well.
 
-Then inspect, sign and fast-forward by hand:
+Then inspect, sign and fast-forward by hand. Check the rendered text and
+paths in `dist/` against the exclusion list as well as checking the staged
+source. The source scan does not inspect what an image depicts.
 
 ```sh
 cd ../public-clone
