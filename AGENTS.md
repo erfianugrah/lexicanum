@@ -183,7 +183,10 @@ is bypassed or broken. PRs get the gates only.
 
 ## Public surface
 
-The repo is mirrored to a public GitHub repository and every page is public.
+Source is also published to a public GitHub repository. The public branch
+has separate history; publish reviewed source changes from a clean public
+clone. Keep direct mirroring of private refs disabled. Treat every page and
+tracked file as public.
 Write so an outside reader gets the technique but no thread to private work:
 no card references (`name#123`), private commit hashes (use the date), local
 paths, LAN-only or login-app hostnames (use `example.com` placeholders), or
