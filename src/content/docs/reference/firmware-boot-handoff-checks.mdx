@@ -1,0 +1,265 @@
+---
+title: "Checking a firmware image's boot handoff in an emulator"
+description: "How to check the layout, entry address and startup state of a firmware image you build yourself before it first runs on hardware: a header check, a boot through the loader in Unicorn, and good and bad control images, shown with a synthetic Cortex-M example."
+author: Erfi Anugrah
+category: reverse-engineering
+---
+
+A loader and the application it starts share an agreement: where the image sits, where execution begins, and what the processor holds at that moment. This page shows how to test that agreement in an emulator, for firmware you own with an unprotected boot interface, before an image that breaks it reaches a board you cannot easily recover.
+
+The example is synthetic. The memory map, loader and applications were written for this page and describe no product. The output shown was produced on 2026-12-26 with Unicorn 2.1.4; nothing here was run on hardware.
+
+**TL;DR:**
+
+- Check the header before anything runs: stack pointer, entry address and image size against the slot.
+- Then run the loader itself and let it start the application. A header can be right while addresses inside the image are wrong.
+- Do not invent the handoff. A harness that jumps to the entry with tidy registers passes an image that depends on those values.
+- Keep one image that must pass and several that must fail, each for a named reason.
+
+## Which check catches what
+
+| Image | Header check | Boot through the loader | Jump straight to the entry |
+|---|---|---|---|
+| Good | pass | pass | pass |
+| Linked for the wrong base | reject | fault | fault |
+| Wrong base, entry word corrected | pass | wrong result | wrong result |
+| Assumes a register is zero | pass | wrong result | pass |
+
+Each row below the first is a bad control. The last column is the shortcut this page argues against: it misses the fourth image.
+
+## The agreement
+
+```dot
+digraph {
+  rankdir=LR; bgcolor="transparent"; nodesep=0.3; ranksep=0.7;
+  fontname="Helvetica,Arial,sans-serif";
+  node [fontname="Helvetica,Arial,sans-serif", fontsize=11, shape=box];
+  edge [fontname="Helvetica,Arial,sans-serif", fontsize=9];
+  reset [label="reset"];
+  loader [label="loader at 0x0000"];
+  header [label="slot header at 0x4000\nstack pointer, entry"];
+  app [label="application\ncode, literals, data"];
+  result [label="result word in RAM"];
+  reset -> loader;
+  loader -> header [label="reads"];
+  loader -> app [label="branches to entry"];
+  app -> result [label="writes"];
+}
+```
+
+1. Reset starts the loader at address `0x0000`.
+2. The loader reads two words from the slot header at `0x4000`: the application's stack pointer and its entry address.
+3. It sets the stack pointer and branches to the entry, leaving its own values in other registers.
+4. The application writes a result word to RAM (random-access memory), which the harness reads.
+
+The two-word header copies the start of a Cortex-M vector table (the table the processor reads on reset and interrupts). Its first two entries hold the initial stack pointer and the address of the reset handler.[^cmsis-startup] For your own firmware, check the loader source and the processor documentation.
+
+| Part of the agreement | Question to answer | How the example checks it |
+|---|---|---|
+| Layout | Which address was the image linked to run at, and where is it stored? | Entry lies inside the stored image; literals resolve when executed |
+| Entry | Which word holds it, and which instruction set bit does it carry? | Header check for the Thumb bit and range |
+| Stack | Is the initial stack pointer in RAM and aligned? | Header check |
+| State | Which registers and settings does the loader leave behind? | The loader runs and sets them itself |
+
+A linker distinguishes the address a section runs at, the VMA (virtual memory address), from the address it is loaded at, the LMA (load memory address).[^ld-sections] They differ on purpose for initialised data copied to RAM at startup. For code that runs in place, a run address that disagrees with the storage address leaves absolute references pointing somewhere else.
+
+## The synthetic example
+
+The script builds a loader and four application images from raw instruction words. It needs no separate compiler. Unicorn emulates processor operations and not the rest of a machine,[^unicorn-qemu] so the harness maps flash and RAM itself and reads the loader's first two words as the reset would.
+
+```python
+import struct
+
+from unicorn import UC_ARCH_ARM, UC_MODE_MCLASS, UC_MODE_THUMB, Uc, UcError
+from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_R4, UC_ARM_REG_SP
+
+FLASH, FLASH_SIZE = 0x00000000, 0x10000
+RAM, RAM_SIZE = 0x20000000, 0x1000
+SLOT, SLOT_SIZE = 0x4000, 0x1000  # where the loader expects the app
+STACK_TOP = RAM + RAM_SIZE
+RESULT = RAM  # the app reports here
+GOOD = 0x600D
+
+
+def code(*halfwords):
+    return struct.pack(f"<{len(halfwords)}H", *halfwords)
+
+
+def words(*values):
+    return struct.pack(f"<{len(values)}I", *values)
+
+
+def loader():
+    body = code(
+        0x4803,          # ldr  r0, =SLOT
+        0x6801,          # ldr  r1, [r0]      ; app stack pointer
+        0xF381, 0x8808,  # msr  msp, r1
+        0x6842,          # ldr  r2, [r0, #4]  ; app entry
+        0x245A,          # movs r4, #0x5a     ; leftover loader state
+        0x4710,          # bx   r2
+        0xBF00,          # nop                ; align the literal
+    )
+    return words(STACK_TOP, 0x8 | 1) + body + words(SLOT)
+
+
+def app(link_base, assumes_r4_is_zero=False):
+    """Header (stack pointer, entry), code, then literals and data."""
+    body = code(
+        0x4802,  # ldr  r0, =value         ; absolute address
+        0x6801,  # ldr  r1, [r0]
+        0x1909 if assumes_r4_is_zero else 0xBF00,  # adds r1, r1, r4 / nop
+        0x4A02,  # ldr  r2, =RESULT
+        0x6011,  # str  r1, [r2]
+        0xE7FE,  # b    .
+    )
+    value_address = link_base + 8 + len(body) + 8
+    header = words(STACK_TOP, (link_base + 8) | 1)
+    return header + body + words(value_address, RESULT, GOOD)
+
+
+def check_header(image):
+    sp, entry = struct.unpack_from("<II", image)
+    assert RAM < sp <= STACK_TOP and sp % 8 == 0, f"stack pointer {sp:#x}"
+    assert entry & 1, f"entry {entry:#x} lacks the Thumb bit"
+    assert SLOT + 8 <= entry - 1 < SLOT + len(image), f"entry {entry:#x} is outside the image"
+    assert len(image) <= SLOT_SIZE, "image does not fit the slot"
+
+
+def machine(image):
+    uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+    uc.mem_map(FLASH, FLASH_SIZE)
+    uc.mem_map(RAM, RAM_SIZE)
+    uc.mem_write(FLASH, b"\xff" * FLASH_SIZE)  # erased flash
+    uc.mem_write(FLASH, loader())
+    uc.mem_write(SLOT, image)
+    return uc
+
+
+def run(uc, sp, entry):
+    uc.reg_write(UC_ARM_REG_SP, sp)
+    try:
+        uc.emu_start(entry, FLASH + FLASH_SIZE, count=100)
+    except UcError as error:
+        return f"fault at {uc.reg_read(UC_ARM_REG_PC):#x}: {error}"
+    result = struct.unpack("<I", uc.mem_read(RESULT, 4))[0]
+    return "pass" if result == GOOD else f"wrong result {result:#x}"
+
+
+def boot_through_loader(image):
+    uc = machine(image)
+    sp, entry = struct.unpack("<II", uc.mem_read(FLASH, 8))
+    return run(uc, sp, entry)
+
+
+def jump_straight_to_app(image):
+    """Set the entry state without running the loader."""
+    uc = machine(image)
+    uc.reg_write(UC_ARM_REG_R4, 0)
+    sp, entry = struct.unpack_from("<II", image)
+    return run(uc, sp, entry)
+
+
+def header_verdict(image):
+    try:
+        check_header(image)
+    except AssertionError as error:
+        return f"reject: {error}"
+    return "pass"
+
+
+wrong_base = app(0x8000)
+images = {
+    "good": app(SLOT),
+    "wrong link base": wrong_base,
+    "wrong base, entry patched": wrong_base[:4] + words(SLOT + 9) + wrong_base[8:],
+    "assumes r4 is zero": app(SLOT, assumes_r4_is_zero=True),
+}
+for name, image in images.items():
+    print(f"{name}\n  header: {header_verdict(image)}")
+    print(f"  loader: {boot_through_loader(image)}")
+    print(f"  direct jump: {jump_straight_to_app(image)}")
+
+assert boot_through_loader(images["good"]) == "pass"
+for name, image in images.items():
+    if name != "good":
+        assert boot_through_loader(image) != "pass", name
+```
+
+Run it with `uv run --with unicorn==2.1.4 python handoff.py`. It prints:
+
+```text
+good
+  header: pass
+  loader: pass
+  direct jump: pass
+wrong link base
+  header: reject: entry 0x8009 is outside the image
+  loader: fault at 0x8008: Invalid instruction (UC_ERR_INSN_INVALID)
+  direct jump: fault at 0x8008: Invalid instruction (UC_ERR_INSN_INVALID)
+wrong base, entry patched
+  header: pass
+  loader: wrong result 0xffffffff
+  direct jump: wrong result 0xffffffff
+assumes r4 is zero
+  header: pass
+  loader: wrong result 0x6067
+  direct jump: pass
+```
+
+## Reading the controls
+
+The good image is the reference. If it fails, fix the harness or the memory model before judging any other image.
+
+The wrong-base image is linked to run at `0x8000` but stored at `0x4000`. Its entry word points into erased flash, so the header check rejects it and the emulator faults.
+
+The third image is the same build with only the entry word corrected. The header check passes it, because the header is all that check reads. When it runs, the application loads its value from the link address, finds erased flash and reports `0xffffffff`.
+
+The fourth image is linked correctly and adds `r4` to its result without setting it first. The loader leaves `0x5a` there. A harness that clears the register and jumps to the entry reports a pass, which describes the harness's state and not the loader's.
+
+## Decision guide
+
+```dot
+digraph {
+  rankdir=LR; bgcolor="transparent"; nodesep=0.3; ranksep=0.7;
+  fontname="Helvetica,Arial,sans-serif";
+  node [fontname="Helvetica,Arial,sans-serif", fontsize=11, shape=box];
+  edge [fontname="Helvetica,Arial,sans-serif", fontsize=9];
+  ref [label="good image passes\nthrough the loader?"];
+  bad [label="each bad control fails\nfor its reason?"];
+  cand [label="candidate passes header\nand loader boot?"];
+  fix [label="fix the harness"];
+  stop [label="fix the image"];
+  next [label="test on hardware\nwith a recovery route"];
+  ref -> bad [label="yes"];
+  ref -> fix [label="no"];
+  bad -> cand [label="yes"];
+  bad -> fix [label="no"];
+  cand -> next [label="yes"];
+  cand -> stop [label="no"];
+}
+```
+
+1. If the good image does not pass through the loader, fix the harness.
+2. If any bad control passes, or fails for a different reason, fix the harness.
+3. If the candidate fails the header check or the loader boot, fix the image.
+4. Otherwise, test it on hardware with a recovery route ready.
+
+## What a pass does not cover
+
+The example has no peripherals, clocks, interrupts, watchdog (a timer that resets the processor if software fails to service it) or timing. If the loader starts a watchdog or enables interrupts before the handoff, model those settings when the application depends on them. A pass shows that this image started and reached its result under this model.
+
+| What to do | Why |
+|---|---|
+| Run the header check on the packaged file | It is cheap and tests the bytes you will ship |
+| Boot through your own loader build | The handoff state comes from code, not from a guess |
+| Make each bad control fail for one stated reason | A control that fails for another reason proves nothing about the check |
+| Add to the model when the loader or application changes | An unmodelled dependency passes silently or fails for the wrong reason |
+
+## Related docs
+
+- [Proving a replacement firmware image in simulation before flashing it](/guides/prove-replacement-firmware-in-simulation/) - a worked application of running a loader before a first hardware test
+- [Testing the assumption a plan depends on before building it](/reference/crux-assumption-test-first/) - why the handoff is tested first
+
+[^cmsis-startup]: Arm, "startup_ARMCM3.c," CMSIS 5.9.0. https://github.com/ARM-software/CMSIS_5/blob/5.9.0/Device/ARM/ARMCM3/Source/startup_ARMCM3.c
+[^ld-sections]: GNU, "Basic linker script concepts," Using LD. https://sourceware.org/binutils/docs/ld/Basic-Script-Concepts.html
+[^unicorn-qemu]: Unicorn Engine, "Unicorn and QEMU," Unicorn documentation. https://www.unicorn-engine.org/docs/beyond_qemu.html

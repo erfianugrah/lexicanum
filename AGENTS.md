@@ -406,6 +406,19 @@ Cite the source path when answering from docs.erfi.io in chat, too.
   by hand before running the fixer. It skips terms already in the file, so
   hand fixes survive; `--redo` asks about every unexplained term again,
   `--max N` caps how many terms pass 1 asks about.
+- **Explain jargon the first time each doc uses it.** Terms that are not
+  abbreviations but that a competent general technical reader may not know are
+  judged by a model: `bun run check:jargon` (`scripts/jargon-review.ts`, prompt
+  in `scripts/jargon-review-prompt.md`), run in the `prose-tells` CI job on
+  first uses in changed paragraphs. Its arguments, exit codes and key match
+  `check:tells`; `JARGON_MODEL` picks the model. Clear a wrong flag with
+  `{/* jargon-ok: <quote> */}`, quoting the term from that paragraph.
+  `bun run jargon:apply <docs>` passes `--apply` to the script. It inserts
+  `term (gloss)` at an unambiguous plain-prose occurrence and lists the rest.
+  Read the diff for meaning and re-run `bun test`. Both commands send the
+  selected Markdown prose to the configured review model; use them on public
+  source only. The check covers new edits; earlier prose has not been audited
+  across the corpus.
 - **One name for one thing.** Do not mix an abbreviation with its expansion in
   the same doc (config/configuration, database/db, auth/authentication). Pick
   the form the doc already uses most and hold it; introducing a third form is

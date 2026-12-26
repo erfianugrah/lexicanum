@@ -128,6 +128,58 @@ Protocol) status and a Cloudflare response with `success: true` and no errors.
 Check the published content at its normal URL (Uniform Resource Locator) to
 confirm what the edge serves; purge acceptance alone does not confirm propagation.
 
+## Publish to the public repository
+
+The public `main` branch has its own history. Never push the development
+`main` to it, and do not fetch the development repository into the public clone.
+`scripts/public-export.ts` stages the development `HEAD` tree on a review branch
+of a separate public clone, named `review/public-export` by default. It copies
+the files of that one tree and does not commit or push.
+
+Clone the public repository once, from its URL, not from a local directory.
+Check that `origin` points to that public repository:
+
+```sh
+git clone https://git.example.com/owner/public-repo.git ../public-clone
+```
+
+Before each publication, with both trusted checkouts clean and idle:
+
+```sh
+git -C ../public-clone switch main
+git -C ../public-clone pull --ff-only
+bun scripts/public-export.ts --dest ../public-clone --denylist ~/path/to/denylist --dry-run
+bun scripts/public-export.ts --dest ../public-clone --denylist ~/path/to/denylist
+```
+
+The denylist is a file outside both repositories with one term per line; lines
+starting with `#` are comments. Terms are matched against every tracked path and
+file, ignoring the case of ASCII (American Standard Code for Information
+Interchange) letters. A missing or empty list, a match, a symlink, a submodule,
+an unsafe path, a hidden index entry, an unclean checkout or a shared object
+store stops the run before staging. The list checks literal strings, so review
+for private context and identifying images as well.
+
+Then inspect, sign and fast-forward by hand:
+
+```sh
+cd ../public-clone
+git diff --cached --stat
+git diff --cached
+# Build and inspect the new output before signing.
+bun install --frozen-lockfile
+BANNED_IDENTIFIERS_FILE=~/path/to/denylist bun run build
+git commit -S
+git verify-commit HEAD
+git push origin HEAD:main
+git switch main
+git pull --ff-only
+git branch -d review/public-export
+```
+
+If the remote rejects the fast-forward because `main` moved, keep the review
+branch for comparison and prepare a fresh export from the new public `main`.
+
 ## Resources
 
 - [Starlight documentation](https://starlight.astro.build/)

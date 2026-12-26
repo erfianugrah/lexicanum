@@ -14,6 +14,7 @@ import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { COLLECTIONS, DOCS } from "./lib/corpus";
+import { checkUrl } from "./lib/link-availability";
 
 const ENABLED = process.env.CHECK_LINKS === "1";
 
@@ -59,38 +60,15 @@ describe.skipIf(!ENABLED)("external links", () => {
       }
       const dead: string[] = [];
       const limited: string[] = [];
+      const inconclusive: string[] = [];
       let checked = 0;
-      // 429 and the gateway errors are the host saying "not now", not "gone":
-      // github.com answered 112 cited URLs with 504 in one run (2026-11-09) while every one of them loaded in a browser.
-      const TRANSIENT = new Set([429, 502, 503, 504]);
       const check = async (url: string, docs: string[]) => {
-        let status = 0;
-        for (const method of ["HEAD", "GET"] as const) {
-          for (let attempt = 0; attempt < 3; attempt++) {
-            let retryAfter = 0;
-            try {
-              const res = await fetch(url, {
-                method,
-                redirect: "follow",
-                signal: AbortSignal.timeout(20000),
-                headers: { "user-agent": "lexicanum-link-check" },
-              });
-              status = res.status;
-              retryAfter = Number(res.headers.get("retry-after")) || 0;
-            } catch {
-              status = 0;
-            }
-            if (!(TRANSIENT.has(status) || status === 0) || attempt === 2) break;
-            // Honour Retry-After (capped), else back off 5 s, 10 s.
-            const wait = Math.min(retryAfter || 5 * (attempt + 1), 30);
-            await new Promise((r) => setTimeout(r, wait * 1000));
-          }
-          if (status < 400 && status !== 0) break;
-        }
+        const { status, verdict } = await checkUrl(url);
         checked++;
-        // A host still throttling after retries is not evidence the page is gone.
-        if (TRANSIENT.has(status)) limited.push(`${status} ${url} (${docs[0]})`);
-        else if (status === 0 || status >= 400) dead.push(`${status || "no response"} ${url} (${docs[0]})`);
+        const line = `${status || "no response"} ${url} (${docs[0]})`;
+        if (verdict === "limited") limited.push(line);
+        else if (verdict === "inconclusive") inconclusive.push(line);
+        else if (verdict === "dead") dead.push(line);
       };
       const PER_HOST = 4;
       await Promise.all(
@@ -107,6 +85,8 @@ describe.skipIf(!ENABLED)("external links", () => {
       );
       console.log(`checked ${checked} URLs on ${byHost.size} hosts; throttled (not counted dead): ${limited.length}`);
       for (const l of limited) console.log(`  ${l}`);
+      console.log(`transport-inconclusive (not counted dead): ${inconclusive.length}`);
+      for (const l of inconclusive) console.log(`  ${l}`);
       expect(dead).toEqual([]);
     },
     { timeout: 900000 },

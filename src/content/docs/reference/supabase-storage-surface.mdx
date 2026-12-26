@@ -1,6 +1,6 @@
 ---
-title: "Supabase Storage surface: direct SQL deletes, list pagination, S3 key handling"
-description: Three Storage behaviours measured on throwaway Pro-org projects in ap-southeast-1 - the trigger that refuses direct SQL deletes on storage.objects and storage.buckets and what a SQL delete leaves behind, list v1 (offset) against list v2 (cursor) at 5,000 to 100,000 rows, and which of 40 object keys the S3 endpoint accepts, with the AWS SDK on Bun and Node. Ends in practices and a list of what was not measured.
+title: "Supabase Storage surface: SQL deletes, list pagination, S3 keys and object versioning"
+description: Three Storage behaviours measured on throwaway Pro-org projects in ap-southeast-1 - the trigger that refuses direct SQL deletes on storage.objects and storage.buckets and what a SQL delete leaves behind, list v1 (offset) against list v2 (cursor) at 5,000 to 100,000 rows, which of 40 object keys the S3 endpoint accepts, and how object versioning treats writes, deletes, row-level security, public reads, lifecycle expiry and S3 calls. Ends in practices and a list of what was not measured.
 author: Erfi Anugrah
 category: supabase
 group: services
@@ -10,7 +10,7 @@ import { Aside } from "@astrojs/starlight/components";
 
 What Storage does when SQL (Structured Query Language) touches `storage.objects`, when a listing goes deep, and when an object key contains a character other than a letter, for anyone who deletes, lists or migrates objects outside the SDK (software development kit)'s happy path. The claims under test come from a Storage blog post dated 2026-03-05[^sb-storage-blog] and the Storage documentation on deleting objects[^sb-storage-delete] and S3 authentication[^sb-s3-auth].
 
-Every figure marked measured comes from the [supabase-lab](https://github.com/erfianugrah/supabase-lab) harness, [experiments/storage-surface](https://github.com/erfianugrah/supabase-lab/tree/2f1a73a/experiments/storage-surface), run on 2026-10-10 against Pro-org projects in `ap-southeast-1`. The delete and listing module (SS01) and the S3 key module (SS02) each ran 3 times, every run on its own freshly created project, six projects in all, created and deleted by the module. The vantage is one laptop. Storage server 1.80.2 and Postgres 17.11 in 3 of 3 runs; `storage.migrations` held 73 rows in 3 of 3 runs. Two earlier runs are not counted: an SS02 run whose key matrix was edited while it ran, and an SS01 run that stalled and was killed. Compute size was not read back. Anything not marked measured is cited to the documentation and was not run.
+Outside [Object versioning](#object-versioning), which states its own runs, every figure marked measured comes from the [supabase-lab](https://github.com/erfianugrah/supabase-lab) harness, [experiments/storage-surface](https://github.com/erfianugrah/supabase-lab/tree/2f1a73a/experiments/storage-surface), run on 2026-10-10 against Pro-org projects in `ap-southeast-1`. The delete and listing module (SS01) and the S3 key module (SS02) each ran 3 times, every run on its own freshly created project, six projects in all, created and deleted by the module. The vantage is one laptop. Storage server 1.80.2 and Postgres 17.11 in 3 of 3 runs; `storage.migrations` held 73 rows in 3 of 3 runs. Two earlier runs are not counted: an SS02 run whose key matrix was edited while it ran, and an SS01 run that stalled and was killed. Compute size was not read back. Anything not marked measured is cited to the documentation and was not run.
 
 **TL;DR:**
 
@@ -19,6 +19,9 @@ Every figure marked measured comes from the [supabase-lab](https://github.com/er
 - **List v1 (offset) slows with depth, list v2 (cursor) does not, inside the database.** `storage.search` at the last page took 43 to 45 ms at 5,000 rows, 212 to 219 ms at 25,000 and 846 to 869 ms at 100,000; `storage.search_v2` took 1.2 to 1.5 ms at every size. Through the gateway from one laptop, v2 showed no depth trend beyond noise.
 - **The S3 endpoint accepts 18 of 40 test keys, refuses 19 with `400 InvalidKey` and answers `403 SignatureDoesNotMatch` for 3.** The split was identical on both hostnames and on Bun and Node. A REST GET of the refused keys returned the same `InvalidKey` body.
 - **supabase-js with a plain `?` in the key uploaded without error, yet a later S3 GET of that key answered 404.** Percent-encoding each path segment in REST calls round-tripped all 18 accepted keys.
+- On a public bucket with versioning, an anonymous request that named a version ID (identifier) read a noncurrent version (an older copy superseded by a write or delete). This also worked after a plain delete. Removing that version by ID withdrew it in the test.
+- **A delete policy without a select policy deletes nothing**: `remove` answered `ok` with `data=[]` on a private versioned bucket.
+- S3 writes create versions. An S3 delete without a version ID adds a delete marker (a version entry that hides the object at its current path). S3 calls that named a version ID answered `409`, and `ListObjectVersions` returned no entries.
 
 ---
 
@@ -27,6 +30,7 @@ Every figure marked measured comes from the [supabase-lab](https://github.com/er
 | You need | Use | Why |
 |---|---|---|
 | To remove objects | The Storage API (REST, S3 or an SDK) | A SQL delete is refused by default, and with the setting on it leaves the backing file |
+| To remove data for good from a versioned bucket | `remove` with each version ID, through a client library | A plain delete only adds a delete marker; see [Object versioning](#object-versioning) |
 | To page through a large prefix | List v2 with a cursor | v1 cost grows with offset: database-side `search` rose from 43 to 45 ms at 5,000 rows to 846 to 869 ms at 100,000 |
 | To name objects after user input | Keys from the 18-key class, or a generated key with the original name stored beside it | 19 keys are refused and 3 fail the signature check |
 | To call REST with an awkward key | Percent-encode each path segment yourself | supabase-js with `a?b.txt` uploaded without error and a later S3 GET of that key answered 404 |
@@ -145,6 +149,98 @@ The likely cause is an unencoded `?` starting a query string in the client's req
 
 ---
 
+## Object versioning
+
+Object versioning keeps earlier copies of an object, and a lifecycle policy expires the noncurrent ones. Both are in public alpha.[^sb-versioning][^sb-lifecycle] These rows come from a separate set of runs on throwaway Team-plan projects in `ap-southeast-1` with supabase-js and storage-js 2.118.0, from one laptop. Storage server was 1.109.3 for SS13, SS14 and the first SS16 run, and 1.112.1 for the rest. Each module ran once, except SS16, which ran twice with identical effects. All ran on 2026-12-16 UTC (Coordinated Universal Time), and SS20b was checked on 2026-12-20.
+
+### Status, writes and deletes
+
+| Behaviour | Measured | Module |
+|---|---|---|
+| New bucket | `DISABLED` unless created `ENABLED`; creating it `SUSPENDED` was refused | [SS13](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T12-51-44-188Z.facts.md) |
+| Status changes over REST | `DISABLED` to `ENABLED`, then `ENABLED` and `SUSPENDED` either way. Nothing returned to `DISABLED`, and `DISABLED` to `SUSPENDED` was refused | [SS13](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T12-51-44-188Z.facts.md) |
+| Delete or overwrite while `DISABLED` | a delete removes the object and keeps nothing; an overwrite keeps one row | [SS14](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T12-54-27-400Z.facts.md) |
+| Upload or plain delete while `ENABLED` | the previous current version stays as noncurrent; a delete adds a delete marker | [SS14](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T12-54-27-400Z.facts.md) |
+| Upload or plain delete while `SUSPENDED` | versions written while enabled are kept; the one unversioned row for the path is replaced, even if it is noncurrent | [SS14](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T12-54-27-400Z.facts.md) |
+| After a plain delete | `download`, `info` and `createSignedUrl` answered `404`; `listV2` hides the key unless asked for delete markers | [SS14](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T12-54-27-400Z.facts.md) |
+
+### Read, restore and remove by version ID
+
+| Action | Measured | Module |
+|---|---|---|
+| `download`, `info`, `createSignedUrl`, `getPublicUrl` with a version ID | returned that version; without an ID, the current one | [SS15](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-49-37-449Z.facts.md) |
+| Restore with `move` and `sourceVersionId` | the restored object gets a new ID and the source version is gone | [SS15](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-49-37-449Z.facts.md) |
+| `copy` of a version to a new path | the source rows stay; over its own path it answered `409` | [SS15](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-49-37-449Z.facts.md) |
+| Remove the delete marker by ID | the delete is undone | [SS15](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-49-37-449Z.facts.md) |
+| Remove a version by ID | permanent; removing the current one promotes the newest remaining; a repeated or unknown ID answers `ok` with `data=[]` | [SS15](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-49-37-449Z.facts.md) |
+
+### Row-level security on a private bucket
+
+Two signed-in users ran each action on a private bucket with versioning on. O owns the rows; X does not. Effects were read back with a service-role listing, because a delete filtered by RLS (row-level security) answers without an error. This is SS16 ([first run](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T12-58-22-946Z.facts.md), [second run](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-49-37-451Z.facts.md)).
+
+| Policies on `storage.objects` | Owner O | Other user X |
+|---|---|---|
+| Owner-scoped `select` and `delete` | list, read, sign, restore, copy and all deletes work, noncurrent versions included | nothing |
+| `select` limited to `archived_at is null` | old versions cannot be read, copied or restored; a plain delete and removing a marker work, removing an old version does not | nothing |
+| Owner-scoped `select`, no `delete` | reads and `copy` work; `move` restore answers `403`; no delete takes effect | nothing |
+| `delete` but no `select` | nothing, including every form of `remove`, which answers `ok` with `data=[]` | nothing |
+| `select` open to authenticated users, owner `delete` | everything | lists, reads, signs and copies every version; cannot restore or delete |
+
+The runs also had insert and update policies. The fourth row is the one that differs from the documentation, which names the `delete` permission for a delete without a version ID.[^sb-versioning] The storage-js 2.116.0 `remove` docstring names `delete` and `select`, and that matched. The same policy set on a `DISABLED` bucket was not run.
+
+### Public buckets and old versions
+
+A public bucket is meant to be read without signing in. The measurement is that this reaches noncurrent versions too, for a request that has the version ID. All rows are SS17 ([artifact](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-50-37-875Z.facts.md)).
+
+| Request | Measured |
+|---|---|
+| Anonymous public read of a noncurrent version by ID, before and after a plain delete | `200` with the old bytes |
+| Public read of the current path after a plain delete | `400` once the cached copy lapsed |
+| Unknown, malformed or other-path ID, or the delete marker's ID | `400` |
+| Public route on a private versioned bucket, current and old version | `400` |
+| Anonymous `listV2` on the public bucket | 0 rows |
+| Warmed public URL (Uniform Resource Locator) of a version, then that version removed by ID | `400` from the first poll |
+| Warmed current URL, then a plain delete | `200` from cache through 56 s, `400` from 61 s |
+
+The two cache rows are one trial each, polled every 5 s from one CDN (content delivery network) location. Whether someone without access can learn a version ID was not measured. Treat every retained version in a public bucket as public, and remove the version by ID to withdraw it.
+
+### Lifecycle policies
+
+A rule expires noncurrent versions after `noncurrentDays`. With `newerNoncurrentVersions` it also keeps that many of the newest noncurrent entries, and both conditions must hold.[^sb-lifecycle]
+
+| Validation and replace | Measured | Module |
+|---|---|---|
+| Accepted | 1 to 1,000 rules; rule ID up to 255 characters, empty or omitted; `noncurrentDays` up to 2,147,483,647; `newerNoncurrentVersions` 1 and 100 | [SS20a](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-53-45-264Z.facts.md) |
+| Refused with `400` | 0 or 1,001 rules; `noncurrentDays` 0 or -1; `newerNoncurrentVersions` 0 or 101; prefix, tag or size filters; duplicate rule IDs; an `expiration` action | [SS20a](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-53-45-264Z.facts.md) |
+| A second `PUT` | replaces the whole policy | [SS20b1](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-53-45-264Z.facts.md) |
+| Bucket status | a policy can be set while `DISABLED` or `SUSPENDED` and is still there after enabling | [SS20c](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-53-45-264Z.facts.md) |
+
+Expiry was checked once, 97.2 h after seeding, on four buckets with a one-day rule or none ([SS20b](https://github.com/erfianugrah/supabase-lab/blob/818d8a0a/experiments/storage-surface/out/2026-12-20/run-2026-12-20T23-59-11-387Z.facts.md)). Each had a path with four noncurrent versions and a path with two noncurrent versions and a noncurrent delete marker.
+
+| Bucket | Left at the check |
+|---|---|
+| `noncurrentDays` 1 | the current version of each path only |
+| `noncurrentDays` 1, `newerNoncurrentVersions` 2 | current plus the two newest noncurrent entries; a delete marker counted as one |
+| The one-day rule, then `SUSPENDED` and one upload | the current version only, so the rule kept running |
+| No policy | everything |
+
+This shows those versions had expired by 97.2 h. It does not say when they expired, so the documented daily schedule is untested.[^sb-lifecycle] No path whose current version was a delete marker was in the test.
+
+### S3 protocol on a versioned bucket
+
+The documentation says the S3 protocol does not yet support versioning semantics.[^sb-versioning] SS21 used the AWS SDK with session-token credentials ([artifact](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-54-53-664Z.facts.md)).
+
+| S3 call | Measured |
+|---|---|
+| `PutObject` over a key, one-part multipart overwrite, `CopyObject` over a key | each keeps the old object as noncurrent; the responses carry no `VersionId` |
+| `DeleteObject` or `DeleteObjects` without a version ID | adds a delete marker; `ListObjectsV2` then omits the key |
+| `GetObject`, `HeadObject`, `CopyObject`, `DeleteObject` naming a version ID | `409` |
+| `ListObjectVersions` | `200` with no versions and no markers, while REST listed them |
+| `GetBucketVersioning`, `PutBucketVersioning` | reads the status and changes it between `ENABLED` and `SUSPENDED` |
+| `aws s3 sync --delete` from an empty directory, 3 keys with 2 versions each | 3 delete markers; all 6 versions kept |
+
+---
+
 ## What to do about it
 
 | Practice | Evidence | Module |
@@ -157,6 +253,11 @@ The likely cause is an unencoded `?` starting a query string in the client's req
 | Never put `//` or dot segments in a key. | `a//b.txt`, `dot/./seg.txt` and `dot/../seg2.txt` answered 403 on both hosts. On Node the request matched what was signed. | SS02h |
 | Percent-encode each path segment in REST calls. | `fetch` with `encodeURIComponent` round-tripped 18 of 18; supabase-js with a plain `?` key uploaded without error and a later S3 GET answered 404 (likely an unencoded `?`, inferred). | SS02e |
 | Before an S3 sync, list source keys and flag any outside the class. | PutObject refused 19 keys. The `aws s3 sync` command was not run; the SDK was. | SS02a-d |
+| Grant `select` alongside `delete` to anyone who must delete. | With `delete` only, every `remove` answered `ok` with `data=[]` and changed nothing. | SS16 |
+| Remove withdrawn versions of a public object by ID. | Anonymous reads by ID returned a noncurrent version after a plain delete. | SS17 |
+| Do not count on `sync --delete` to free a versioned bucket. | It added 3 delete markers and kept all 6 versions. Billing was not measured. | SS21 |
+| Use a client library, not S3, to read or remove a version. | S3 calls naming a version ID answered `409`; `ListObjectVersions` returned none. | SS21 |
+| Verify that the lifecycle rule removed the intended versions. | A single read at 97.2 h confirmed which versions survived a one-day rule; the read cannot date the deletions. | SS20b |
 
 ```dot
 digraph {
@@ -188,6 +289,9 @@ digraph {
 | Blog post | Up to 14.8x faster deep pagination on 60 million rows; constant time regardless of depth | Constant in the database-side `search_v2` column (1.2 to 1.5 ms); no depth trend client-side beyond noise; the 14.8x not reproduced | not comparable, table 600 times smaller |
 | Error codes page[^sb-storage-errors] | `InvalidKey`: follow the naming conventions | 18 keys accepted, 19 refused, 3 failed the signature check | the page names no accepted characters |
 | Blog post | No statement about `TRUNCATE` | Not covered by the trigger (rolled-back probe) | the post is silent |
+| Object versioning page[^sb-versioning] | A delete without a version ID needs the `delete` permission | With no `select` policy it changed nothing | differs |
+| Object versioning page | A read policy covers noncurrent versions | Same on a private bucket; a public bucket also served them anonymously by ID | the public case was not found on that page |
+| Lifecycle policies page[^sb-lifecycle] | Noncurrent delete markers count toward `newerNoncurrentVersions` | Same | consistent |
 
 The RUNLOG records no upstream report for any row.
 
@@ -201,6 +305,9 @@ The RUNLOG records no upstream report for any row.
 - Listing: layouts with many sub-prefixes, delimiter behaviour on mixed folders, `sortBy` on columns other than name, listings with a `search` string, concurrent load, tables of millions of rows. Rows were inserted by SQL, from one laptop vantage.
 - S3 keys: keys longer than the one 204-character multibyte key, `DeleteObjects` (batch), `CopyObject` with a special-character destination, any region other than `ap-southeast-1`, and any client other than the AWS SDK for JavaScript v3 and supabase-js. A user-JWT session under RLS (row-level security) (SS05d), a 128-part multipart upload (SS03a) and 2 GiB objects were measured on [Storage large objects](/reference/supabase-storage-large-objects/).
 - A committed `TRUNCATE`, how long an orphaned file persists, and its effect on storage accounting.
+- Versioning: any plan other than Team, billing for retained versions, and deleting a bucket that still holds versions.
+- The SQL delete, list and key results above on a versioned bucket. They ran on Storage server 1.80.2.
+- Public reads of a version cached before it became noncurrent, other CDN locations, and lifecycle expiry timing.
 
 Multipart with many parts, objects up to 2 GiB, range and conditional reads, TUS and the CDN (content delivery network) cache per read path were measured on 2026-10-12 (SS03 to SS07) and are on [Storage large objects](/reference/supabase-storage-large-objects/), as are the supabase-js `download()` path, a private bucket and compression on the wire, measured on 2026-10-21 (SS08).
 
@@ -217,8 +324,18 @@ Multipart with many parts, objects up to 2 GiB, range and conditional reads, TUS
 | 18 / 19 / 3 key split on both hosts and both runtimes | 40 keys through 9 operations, four matrices per run | [SS02](https://github.com/erfianugrah/supabase-lab/blob/2f1a73a/experiments/storage-surface/tests/ss02-s3-key-canary.ts) (SS02a-d) |
 | REST and supabase-js on the 18 keys; stored names | `fetch` with encoded segments, supabase-js with plain strings, `storage.objects` rows compared with the requested keys | [SS02](https://github.com/erfianugrah/supabase-lab/blob/2f1a73a/experiments/storage-surface/tests/ss02-s3-key-canary.ts) (SS02e, SS02f) |
 | The three 403 keys, client against endpoint | loopback listener recording the request line and recomputing the signature | [SS02](https://github.com/erfianugrah/supabase-lab/blob/2f1a73a/experiments/storage-surface/tests/ss02-s3-key-canary.ts) (SS02h) |
+| Status transitions | create and update each status, then read it back | [SS13](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/tests/ss13-versioning-capability-status.ts) |
+| Write and delete results by status | rows listed after each upload and delete | [SS14](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/tests/ss14-versioning-write-delete-matrix.ts) |
+| Read, restore and remove by ID | byte-coded versions read back after each action | [SS15](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/tests/ss15-versioning-restore-read-delete.ts) |
+| RLS effects on versions | two users, five policy sets, service-role listing before and after | [SS16](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/tests/ss16-versioning-rls.ts) |
+| Public reads and CDN after delete | anonymous requests and 120 s polling | [SS17](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/tests/ss17-versioning-public-cdn.ts) |
+| Lifecycle validation and replace | accept and refuse requests, then read the policy back | [SS20a-c](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/tests/ss20-lifecycle-validation.ts) |
+| Lifecycle expiry | seeded buckets compared with the listing at 97.2 h | [SS20b](https://github.com/erfianugrah/supabase-lab/blob/818d8a0a/experiments/storage-surface/tests/ss20b-lifecycle-expiry.ts) |
+| S3 behaviour | each S3 call followed by a service-role listing | [SS21](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/tests/ss21-versioning-s3-protocol.ts) |
 
 Results and caveats are in the [RUNLOG](https://github.com/erfianugrah/supabase-lab/blob/2f1a73a/experiments/storage-surface/RUNLOG.md). The artifacts, with refs and hostnames redacted, are in [`out/2026-10-10`](https://github.com/erfianugrah/supabase-lab/tree/2f1a73a/experiments/storage-surface/out/2026-10-10).
+
+The versioning runs are in the [RUNLOG at `dbd960a8`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/RUNLOG.md) with artifacts in [`out/2026-12-16`](https://github.com/erfianugrah/supabase-lab/tree/dbd960a8/experiments/storage-surface/out/2026-12-16), and the expiry check is in the [RUNLOG at `818d8a0a`](https://github.com/erfianugrah/supabase-lab/blob/818d8a0a/experiments/storage-surface/RUNLOG.md) with [`out/2026-12-20`](https://github.com/erfianugrah/supabase-lab/tree/818d8a0a/experiments/storage-surface/out/2026-12-20).
 
 ---
 
@@ -228,6 +345,14 @@ Results and caveats are in the [RUNLOG](https://github.com/erfianugrah/supabase-
 |---|---|---|---|
 | SS01 | storage-surface | [`ss01-delete-guard-listing.ts`](https://github.com/erfianugrah/supabase-lab/blob/2f1a73a/experiments/storage-surface/tests/ss01-delete-guard-listing.ts) | [`out/2026-10-10`](https://github.com/erfianugrah/supabase-lab/tree/2f1a73a/experiments/storage-surface/out/2026-10-10) |
 | SS02 | storage-surface | [`ss02-s3-key-canary.ts`](https://github.com/erfianugrah/supabase-lab/blob/2f1a73a/experiments/storage-surface/tests/ss02-s3-key-canary.ts) | [`out/2026-10-10`](https://github.com/erfianugrah/supabase-lab/tree/2f1a73a/experiments/storage-surface/out/2026-10-10) |
+| SS13 | storage-surface | [`ss13-versioning-capability-status.ts`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/tests/ss13-versioning-capability-status.ts) | [`12-51-44`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T12-51-44-188Z.facts.md) |
+| SS14 | storage-surface | [`ss14-versioning-write-delete-matrix.ts`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/tests/ss14-versioning-write-delete-matrix.ts) | [`12-54-27`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T12-54-27-400Z.facts.md) |
+| SS15 | storage-surface | [`ss15-versioning-restore-read-delete.ts`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/tests/ss15-versioning-restore-read-delete.ts) | [`22-49-37-449`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-49-37-449Z.facts.md) |
+| SS16 | storage-surface | [`ss16-versioning-rls.ts`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/tests/ss16-versioning-rls.ts) | [`12-58-22`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T12-58-22-946Z.facts.md), [`22-49-37-451`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-49-37-451Z.facts.md) |
+| SS17 | storage-surface | [`ss17-versioning-public-cdn.ts`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/tests/ss17-versioning-public-cdn.ts) | [`22-50-37`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-50-37-875Z.facts.md) |
+| SS20a-c | storage-surface | [`ss20-lifecycle-validation.ts`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/tests/ss20-lifecycle-validation.ts) | [`22-53-45`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-53-45-264Z.facts.md) |
+| SS20b | storage-surface | [`ss20b-lifecycle-expiry.ts`](https://github.com/erfianugrah/supabase-lab/blob/818d8a0a/experiments/storage-surface/tests/ss20b-lifecycle-expiry.ts) | [`23-59-11`](https://github.com/erfianugrah/supabase-lab/blob/818d8a0a/experiments/storage-surface/out/2026-12-20/run-2026-12-20T23-59-11-387Z.facts.md) |
+| SS21 | storage-surface | [`ss21-versioning-s3-protocol.ts`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/tests/ss21-versioning-s3-protocol.ts) | [`22-54-53`](https://github.com/erfianugrah/supabase-lab/blob/dbd960a8/experiments/storage-surface/out/2026-12-16/run-2026-12-16T22-54-53-664Z.facts.md) |
 
 ## Related docs
 
@@ -246,3 +371,5 @@ Results and caveats are in the [RUNLOG](https://github.com/erfianugrah/supabase-
 [^sb-storage-delete]: Supabase, "Delete objects," Supabase Docs. https://supabase.com/docs/guides/storage/management/delete-objects
 [^sb-s3-auth]: Supabase, "S3 authentication," Supabase Docs. https://supabase.com/docs/guides/storage/s3/authentication
 [^sb-storage-errors]: Supabase, "Storage error codes," Supabase Docs. https://supabase.com/docs/guides/storage/debugging/error-codes
+[^sb-versioning]: Supabase, "Object versioning," Supabase Docs. https://supabase.com/docs/guides/storage/buckets/object-versioning
+[^sb-lifecycle]: Supabase, "Lifecycle policies," Supabase Docs. https://supabase.com/docs/guides/storage/buckets/lifecycle-policies

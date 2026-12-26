@@ -1,0 +1,235 @@
+---
+title: "Debugging firmware that passes in a simulator and hangs on hardware"
+description: "A how-to for firmware you own: find an interrupt handler that depends on two peripheral events arriving together, separate the events in the model, explore delays with seeded random schedules, and test that the simulator is running the code you just built. Uses a small made-up peripheral in Python."
+author: Erfi Anugrah
+category: reverse-engineering
+---
+
+A simulator run can pass while the same firmware hangs on the chip. One cause is a peripheral model that raises two events at the same instant when real hardware can raise the second one later. This guide reproduces that class of fault with a made-up peripheral, then adds two checks: seeded random event timing, and a test that the simulator runs the code you think it does. You need firmware and a simulator that you can change, and Python 3 for the examples.
+
+**TL;DR:**
+
+- List the events your handler reads, and ask of each pair whether the model forces an order or a gap that the data sheet does not promise.
+- Make the delay between events a parameter of the model. Reproduce the hang with the old firmware before you change it.
+- Draw delays from a seeded generator, print the seed on failure and replay it.
+- Test separately that reloading code into a running emulator changes what it executes.
+
+## Architecture overview
+
+The made-up peripheral is a mailbox. It raises `DONE` when a message has arrived and `READY` when the CPU (central processing unit) owns the buffer again. The driver must arm the mailbox for the next message, and arming is ignored while the CPU does not own the buffer. The interrupt handler runs 2 time units after the first pending event.
+
+```dot
+digraph {
+  rankdir=LR; bgcolor="transparent"; nodesep=0.3; ranksep=0.7;
+  fontname="Helvetica,Arial,sans-serif";
+  node [fontname="Helvetica,Arial,sans-serif", fontsize=11, shape=box];
+  edge [fontname="Helvetica,Arial,sans-serif", fontsize=9];
+  done [label="DONE at time 0"];
+  irq [label="handler at time 2"];
+  ready [label="READY at time 3"];
+  late [label="handler at time 5"];
+  hang [label="mailbox never armed"];
+  done -> irq;
+  irq -> ready [label="arm ignored"];
+  ready -> late;
+  late -> hang [label="no DONE: nothing to do"];
+}
+```
+
+Text fallback:
+
+1. `DONE` arrives at time 0 and the handler runs at time 2.
+2. The old handler tries to arm the mailbox. The CPU does not own the buffer yet, so the request is ignored.
+3. `READY` arrives at time 3 and the handler runs again at time 5.
+4. The old handler only acts on `DONE`, so nothing arms the mailbox and no further message arrives.
+
+## Step 1: find the assumption in the model
+
+Save this as `sim.py`:
+
+```python
+import random
+
+
+class Peripheral:
+    """A made-up mailbox. DONE: a message arrived. READY: the CPU owns the buffer."""
+
+    def __init__(self):
+        self.events = set()
+        self.cpu_owns = False
+        self.armed = True
+
+    def arm(self):
+        if not self.cpu_owns:
+            return  # ignored, as the made-up data sheet says
+        self.cpu_owns = False
+        self.armed = True
+
+
+def old_driver(dev):
+    if "DONE" in dev.events:
+        dev.arm()  # assumes READY has happened too
+    dev.events.clear()
+
+
+def fixed_driver(dev):
+    if "READY" in dev.events:
+        dev.arm()
+    dev.events.clear()
+
+
+def run(driver, gap_for, messages=20, latency=2):
+    """Deliver messages one by one. Return how many the peripheral accepted."""
+    dev, now, accepted, trace = Peripheral(), 0, 0, []
+    for _ in range(messages):
+        if not dev.armed:
+            break
+        dev.armed = False
+        accepted += 1
+        gap = gap_for()
+        trace.append(gap)
+        schedule = {now: ["DONE"]}
+        schedule.setdefault(now + gap, []).append("READY")
+        irq_at = None
+        for now in range(now, now + 20):
+            for name in schedule.get(now, []):
+                dev.events.add(name)
+                if name == "READY":
+                    dev.cpu_owns = True
+                if irq_at is None:
+                    irq_at = now + latency
+            if now == irq_at:
+                driver(dev)
+                irq_at = None
+        now += 1
+    return accepted, trace
+
+
+def seeded(seed):
+    rng = random.Random(seed)
+    return lambda: rng.randint(0, 6)
+
+
+def first_failure(driver, seeds=range(1000)):
+    for seed in seeds:
+        accepted, trace = run(driver, seeded(seed))
+        if accepted < 20:
+            return seed, accepted, trace
+    return None
+
+
+if __name__ == "__main__":
+    for name, driver in (("old", old_driver), ("fixed", fixed_driver)):
+        print(name, "same instant:", run(driver, lambda: 0)[0])
+        print(name, "first failing seed:", first_failure(driver))
+```
+
+`old_driver` acts on `DONE` and assumes `READY` is already set. `fixed_driver` arms on `READY`, the event that says arming will work. With a gap of 0 both accept all 20 messages, so a model that raises the two events together cannot tell them apart.
+
+For your own firmware, read what the data sheet or reference manual promises about the order of the events. Where it gives no bound on the gap, the model should let you choose one.
+
+## Step 2: reproduce the hang before fixing it
+
+Replace the zero gap with a fixed one and run the old driver:
+
+```bash
+python3 -c 'from sim import *; [print(g, run(old_driver, lambda: g)[0]) for g in range(5)]'
+```
+
+Gaps of 0, 1 and 2 accept 20 messages. Gaps of 3 and 4 accept 1. The boundary is the handler latency of 2 units: a `READY` that arrives before the handler runs is already pending when it does.
+
+Save the failing run as a control. Verify that the same schedule stops `old_driver` after one accepted message and lets `fixed_driver` accept all 20. With real firmware, keep the exact image that hung so the test can run against it again.
+
+## Step 3: explore seeded random schedules
+
+A fixed delay finds the fault you already suspect. `seeded` draws a gap from 0 to 6 for every message, from a generator that belongs to one run:
+
+```bash
+python3 sim.py
+```
+
+```text
+old same instant: 20
+old first failing seed: (0, 1, [6])
+fixed same instant: 20
+fixed first failing seed: None
+```
+
+Seed 0 draws a gap of 6 for the first message and the old driver stops after it. The fixed driver passes seeds 0 to 999. That result covers these seeds, gaps up to 6 and a latency of 2. It says nothing about other gaps or about events the model leaves out.
+
+Python documents that reusing a seed reproduces the sequence, as long as multiple threads are not running[^py-random]. Give each run its own `random.Random` instance, so that another test drawing numbers cannot shift the schedule. Record the seed and the drawn delays in the failure message, and turn a failing schedule into a fixed regression test.
+
+## Step 4: test that the simulator runs the new code
+
+An emulator may translate or decode instructions once and reuse the result. Unicorn, a CPU emulator library, caches translated blocks, and its FAQ (frequently asked questions) says that an operation on a cached address does not take effect at once without a call to `uc_ctl_remove_cache`[^uc-faq]. A test that reuses one emulator instance and loads a patched or rebuilt image from the host can then exercise the earlier code.
+
+Test this apart from the timing model, with two images whose results differ. Run the first, load the second into the same instance, run again and compare with a fresh instance. Save this toy version as `fresh.py`:
+
+```python
+class CachingCpu:
+    """A toy emulator that decodes each address once, then reuses the result."""
+
+    def __init__(self, image):
+        self.memory = bytearray(image)
+        self.decoded = {}
+
+    def step(self, address):
+        if address not in self.decoded:
+            self.decoded[address] = self.memory[address]
+        return self.decoded[address]
+
+    def load(self, image, flush):
+        self.memory[:] = image
+        if flush:
+            self.decoded.clear()
+
+
+def reload_matches_fresh(flush):
+    old, new = bytes([1]), bytes([2])
+    reused = CachingCpu(old)
+    reused.step(0)  # fill the cache
+    reused.load(new, flush)
+    return reused.step(0) == CachingCpu(new).step(0)
+
+
+assert reload_matches_fresh(flush=True)
+assert not reload_matches_fresh(flush=False)  # the check can fail
+print("ok")
+```
+
+The second assertion removes the flush and expects a mismatch, which shows that the check can fail. In a real emulator, execute the old instruction before replacing it, because an address that was never run has nothing cached.
+
+Also compare a hash of the file the simulator loaded with a hash of the file the build produced. That catches a stale file path, which the cache test does not.
+
+## Verification
+
+| Check | Command | Expected |
+|---|---|---|
+| The model hides the fault with no gap | `python3 sim.py` | both drivers print 20 for "same instant" |
+| The old driver fails under random timing | `python3 sim.py` | a failing seed for `old` |
+| The fixed driver passes the sweep | `python3 sim.py` | `None` for `fixed` |
+| Reloaded code is executed | `python3 fresh.py` | `ok` |
+
+The outputs shown here came from Python 3.14.10. They describe the toy model only, and no hardware was involved.
+
+## Gotchas and Lessons Learned
+
+- A simulator and its firmware are often written from the same reading of the manual, so a wrong belief passes on both sides. Have a test on your own hardware as the last check, with a way to recover it.
+- Randomising the delay does not add missing behaviour. An event the model never raises stays untested under every seed.
+- A sweep that always fails or never fails tells you little. Run it against code with a known fault and see it fail.
+- Python guarantees the sequence across versions for `random()` with a compatible seeder. Methods such as `randint` may change between versions, so keep a failing schedule as literal delays in its regression test[^py-random].
+
+## File reference
+
+| File | Contents |
+|---|---|
+| `sim.py` | mailbox model, old and fixed drivers, seeded sweep |
+| `fresh.py` | reload test against a fresh instance, with its failing control |
+
+## Related docs
+
+- [Proving a replacement firmware image in simulation before flashing it](/guides/prove-replacement-firmware-in-simulation/) - the wider method of checking a firmware image before it reaches hardware
+- [An escape hatch for a radio chip with no debug access](/guides/radio-escape-hatch-without-swd/) - planning recovery before the first hardware test
+
+[^uc-faq]: Unicorn Engine, "Frequently asked questions," GitHub. https://github.com/unicorn-engine/unicorn/blob/master/docs/FAQ.md
+[^py-random]: Python Software Foundation, "random - Generate pseudo-random numbers," Python documentation. https://docs.python.org/3/library/random.html#notes-on-reproducibility

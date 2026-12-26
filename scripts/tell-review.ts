@@ -63,11 +63,11 @@ const NOT_RUNNING = /^\s*(\||#|import\s|export\s|<|\[\^[^\]]+\]:|:::|\{)/;
 const LIST_ITEM = /^\s*([-*+]|\d+\.)\s/;
 
 /** Running-text paragraphs: blank lines, non-prose lines and list items end one. */
-export function paragraphs(doc: Doc): Para[] {
+export function paragraphs(doc: Doc, minWords = 4): Para[] {
   const out: Para[] = [];
   let cur: Para | null = null;
   const flush = () => {
-    if (cur && cur.text.trim().split(/\s+/).length >= 4) out.push(cur);
+    if (cur && cur.text.trim().split(/\s+/).length >= minWords) out.push(cur);
     cur = null;
   };
   for (const l of doc.lines) {
@@ -293,13 +293,13 @@ export function flagsFrom(answer: unknown[], t: Task): Flag[] {
   return flags;
 }
 
-function git(args: string[]): string {
+export function git(args: string[]): string {
   const p = Bun.spawnSync(["git", ...args], { stdout: "pipe", stderr: "pipe" });
   if (p.exitCode !== 0) throw new ModelError(`git ${args.join(" ")}: ${p.stderr.toString().trim()}`);
   return p.stdout.toString();
 }
 
-function defaultBase(): string {
+export function defaultBase(): string {
   const p = Bun.spawnSync(["git", "rev-parse", "--verify", "-q", "@{upstream}"], { stdout: "pipe", stderr: "pipe" });
   return p.exitCode === 0 ? p.stdout.toString().trim() : "HEAD";
 }
